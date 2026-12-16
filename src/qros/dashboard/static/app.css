@@ -156,7 +156,7 @@ body.embed .topbar { padding-top: 6px; }
 .badge svg { width: 12px; height: 12px; flex: none; }
 .badge--robust { background: var(--long-soft); color: var(--long); }
 .badge--fragile { background: var(--watch-soft); color: var(--watch); }
-.badge--no-edge, .badge--insufficient, .badge--running, .badge--failed { background: var(--neutral-soft); color: var(--neutral); }
+.badge--no-edge, .badge--insufficient, .badge--running, .badge--failed, .badge--superseded { background: var(--neutral-soft); color: var(--neutral); }
 .badge--invalid { background: var(--short-soft); color: var(--short); }
 .badge--critical { background: var(--short-soft); color: var(--short); }
 .badge--warning { background: var(--watch-soft); color: var(--watch); }
@@ -168,6 +168,7 @@ body.embed .topbar { padding-top: 6px; }
 .gate--pass { color: var(--long); }
 .gate--fail { color: var(--short); }
 .gate--na { color: var(--faint); }
+.gate--claimed { color: var(--watch); }
 .gate svg { width: 13px; height: 13px; }
 .wcount { display: inline-flex; gap: 6px; font: 600 12px/1 var(--sans); }
 .wcount span { display: inline-flex; align-items: center; gap: 3px; }

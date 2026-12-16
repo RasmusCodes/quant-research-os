@@ -13,7 +13,10 @@
       "required": ["name"],
       "properties": {
         "name": {"type": "string"},
+        "key": {"type": "string", "description": "Stable identity of the record in its source (used by qros sync to recognise a re-run)."},
         "family": {"type": "string", "description": "Trial family for multiple-testing accounting (all configurations tried for one idea)."},
+        "family_trials": {"type": "object", "required": ["external"], "description": "Configurations of this family tried in the source and not reported, counted as trials.",
+                          "properties": {"external": {"type": "integer", "minimum": 0}, "note": {"type": "string"}}},
         "model": {"type": "string"},
         "model_version": {"type": "string"},
         "parent": {"type": "string", "description": "Experiment id this run derives from (model lineage)."},
@@ -27,7 +30,8 @@
             {"type": "object", "required": ["statement"], "properties": {
               "title": {"type": "string"}, "statement": {"type": "string"}, "rationale": {"type": "string"},
               "prediction": {"type": "object"}, "criteria": {"type": "array"},
-              "registered_at_claimed": {"type": "string", "description": "Recorded as a note; qros uses its own registration time."},
+              "registered_at_claimed": {"type": "string", "description": "The source's own dated registration (e.g. the commit that added the hypothesis to its pre-registration). Kept as a claim: the preregistration gate shows 'claimed' when it precedes started_at; only registration in qros can pass."},
+              "evidence": {"type": "object", "description": "Where the claim comes from (document, commit, date)."},
               "register": {"type": "boolean"}}}
           ]
         }
@@ -63,7 +67,9 @@
       "properties": {
         "name": {"type": "string"}, "start": {"type": "string"}, "end": {"type": "string"},
         "opened": {"type": "boolean"}, "purpose": {"type": "string"}, "max_touches": {"type": "integer"},
-        "description": {"type": "string"}
+        "description": {"type": "string"},
+        "prior_touches": {"type": "array", "description": "Looks at this holdout before the run, from the source's own ledger; each counts against max_touches.",
+                          "items": {"type": "object", "required": ["at"], "properties": {"at": {"type": "string"}, "purpose": {"type": "string"}}}}
       }
     },
     "data": {

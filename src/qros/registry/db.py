@@ -10,8 +10,47 @@ from typing import Any, Iterator
 
 from qros.util.hashing import canonical_json, sha256_text
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 GENESIS_HASH = "0" * 64
+
+# Upgrades from version N-1 to N, applied in order to registries created by an older qros. A new
+# registry gets schema.sql directly, which always describes the latest version.
+MIGRATIONS: dict[int, list[str]] = {
+    2: [
+        "ALTER TABLE hypotheses ADD COLUMN claimed_registered_at TEXT",
+        "ALTER TABLE hypotheses ADD COLUMN claim_json TEXT",
+        """CREATE TABLE sync_sources (
+            source_key    TEXT PRIMARY KEY,
+            connection    TEXT NOT NULL,
+            project       TEXT,
+            adapter       TEXT NOT NULL,
+            run_key       TEXT NOT NULL,
+            content_hash  TEXT NOT NULL,
+            experiment_id TEXT REFERENCES experiments(id),
+            status        TEXT NOT NULL,
+            first_seen    TEXT NOT NULL,
+            last_seen     TEXT NOT NULL,
+            last_changed  TEXT NOT NULL,
+            versions      INTEGER NOT NULL DEFAULT 1,
+            error         TEXT)""",
+        "CREATE INDEX idx_sync_sources_connection ON sync_sources(connection)",
+        """CREATE TABLE sync_runs (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            connection  TEXT NOT NULL,
+            project     TEXT,
+            adapter     TEXT NOT NULL,
+            root        TEXT,
+            started_at  TEXT NOT NULL,
+            finished_at TEXT,
+            discovered  INTEGER NOT NULL DEFAULT 0,
+            added       INTEGER NOT NULL DEFAULT 0,
+            changed     INTEGER NOT NULL DEFAULT 0,
+            unchanged   INTEGER NOT NULL DEFAULT 0,
+            missing     INTEGER NOT NULL DEFAULT 0,
+            failed      INTEGER NOT NULL DEFAULT 0,
+            error       TEXT)""",
+    ],
+}
 
 
 def connect(path: str | Path) -> sqlite3.Connection:
@@ -31,16 +70,51 @@ def schema_sql() -> str:
     return resources.files("qros.registry").joinpath("schema.sql").read_text(encoding="utf-8")
 
 
-def migrate(conn: sqlite3.Connection) -> int:
-    """Create or upgrade the schema. Returns the schema version after migrating."""
-    version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version == 0:
-        conn.executescript("BEGIN;\n" + schema_sql() + f"\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;")
-        version = SCHEMA_VERSION
+def _run_script(conn: sqlite3.Connection, script: str) -> None:
+    try:
+        conn.executescript(script)
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
+def schema_version(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def migrate(conn: sqlite3.Connection, applied: list[int] | None = None) -> int:
+    """Create or upgrade the schema. Returns the schema version after migrating.
+
+    Each upgrade step runs in its own transaction together with its version bump, so an interrupted
+    upgrade leaves the registry at the last complete version and the next open resumes from there.
+    Steps this call applied are appended to ``applied``.
+    """
+    version = schema_version(conn)
     if version > SCHEMA_VERSION:
         raise RuntimeError(
             f"Registry schema v{version} is newer than this qros (v{SCHEMA_VERSION}); upgrade quant-research-os."
         )
+    if version == 0:
+        _run_script(conn, "BEGIN;\n" + schema_sql() + f"\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;")
+        return SCHEMA_VERSION
+    while version < SCHEMA_VERSION:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            version = schema_version(conn)  # another process may have upgraded while this one waited
+            if version < SCHEMA_VERSION:
+                step = version + 1
+                for statement in MIGRATIONS[step]:
+                    conn.execute(statement)
+                conn.execute(f"PRAGMA user_version = {step}")
+                version = step
+                if applied is not None:
+                    applied.append(step)
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
     return version
 
 

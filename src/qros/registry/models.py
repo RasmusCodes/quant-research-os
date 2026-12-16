@@ -89,6 +89,9 @@ class Hypothesis:
     status_note: str | None
     status_updated_at: str | None
     versions: list[HypothesisVersion] = field(default_factory=list)
+    # Imported hypotheses: when the source says it was registered, and its evidence (not witnessed by qros).
+    claimed_registered_at: str | None = None
+    claim: dict[str, Any] | None = None
 
     @property
     def current(self) -> HypothesisVersion:

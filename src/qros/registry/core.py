@@ -74,7 +74,8 @@ class Registry:
         elif not db_path.is_file():
             raise FileNotFoundError(f"No qros registry at {self.path}. Create one with `qros init`.")
         self.conn = db.connect(db_path)
-        db.migrate(self.conn)
+        upgraded: list[int] = []
+        db.migrate(self.conn, applied=upgraded)
         self.objects = ObjectStore(self.path / "objects")
         self.clock: Clock = clock or SystemClock()
         self._returns_cache: dict[tuple[str, str], pd.Series] = {}
@@ -88,6 +89,9 @@ class Registry:
                 if researcher:
                     db.set_meta(self.conn, "researcher", researcher)
                 self._event("registry.created", "registry", None, {"qros": __version__})
+        elif upgraded:
+            with db.transaction(self.conn):
+                self._event("registry.migrated", "registry", None, {"schema_versions": upgraded, "qros": __version__})
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -506,7 +510,29 @@ class Registry:
             "SELECT * FROM hypothesis_versions WHERE hypothesis_id = ? ORDER BY version", (hid,))]
         return Hypothesis(row["id"], row["title"], row["family"], row["status"], row["researcher"], row["created_at"],
                           row["registered_at"], row["current_version"], row["status_note"],
-                          row["status_updated_at"], versions)
+                          row["status_updated_at"], versions, claimed_registered_at=row["claimed_registered_at"],
+                          claim=_loads(row["claim_json"]))
+
+    def record_preregistration_claim(self, hid: str, claimed_at: Any, evidence: dict[str, Any] | None = None) -> Hypothesis:
+        """Record when an imported hypothesis was registered according to its source, and the evidence.
+
+        qros did not witness that registration, so it never counts as a verified pre-registration: the
+        pre-registration check reports it as *claimed*. The first claim stands; a different later claim
+        raises (a source that changes its story is itself a finding).
+        """
+        when = to_iso(parse_iso(str(claimed_at)))
+        hyp = self.get_hypothesis(hid)
+        if hyp.claimed_registered_at:
+            if hyp.claimed_registered_at == when:
+                return hyp
+            raise RegistryError(f"{hid} already carries a claimed registration time ({hyp.claimed_registered_at}); "
+                                f"the source now claims {when}")
+        with db.transaction(self.conn):
+            self.conn.execute("UPDATE hypotheses SET claimed_registered_at = ?, claim_json = ? WHERE id = ?",
+                              (when, _dumps(evidence or {}), hid))
+            self._event("hypothesis.claim_recorded", "hypothesis", hid,
+                        {"claimed_registered_at": when, "evidence": evidence or {}})
+        return self.get_hypothesis(hid)
 
     def list_hypotheses(self) -> list[Hypothesis]:
         return [self.get_hypothesis(r["id"]) for r in self._all("SELECT id FROM hypotheses ORDER BY id")]
@@ -544,15 +570,24 @@ class Registry:
             rows = self._all("SELECT * FROM holdout_access ORDER BY id")
         return [dict(r) for r in rows]
 
-    def touch_holdout(self, holdout: str, experiment_id: str | None, purpose: str) -> None:
+    def touch_holdout(self, holdout: str, experiment_id: str | None, purpose: str, *,
+                      declared_at: Any = None) -> None:
+        """Record a look at a sealed holdout.
+
+        ``declared_at`` records a look that happened outside this registry (a source repository's own
+        holdout ledger), at the time the source gives; the audit event marks it as declared.
+        """
         hoid = self.get_holdout(holdout).id
         with db.transaction(self.conn):
             now = self.now()
+            when = to_iso(parse_iso(str(declared_at))) if declared_at is not None else now
             self.conn.execute("INSERT INTO holdout_access(holdout_id, experiment_id, purpose, accessed_at)"
-                              " VALUES(?,?,?,?)", (hoid, experiment_id, purpose, now))
+                              " VALUES(?,?,?,?)", (hoid, experiment_id, purpose, when))
             n = self._one("SELECT COUNT(*) FROM holdout_access WHERE holdout_id = ?", (hoid,))[0]
-            self._event("holdout.accessed", "holdout", hoid, {"experiment": experiment_id, "purpose": purpose,
-                                                              "touch": n}, at=now)
+            payload = {"experiment": experiment_id, "purpose": purpose, "touch": n}
+            if declared_at is not None:
+                payload.update({"declared": True, "declared_at": when})
+            self._event("holdout.accessed", "holdout", hoid, payload, at=now)
 
     def ensure_family(self, name: str, description: str | None = None) -> str:
         with db.transaction(self.conn):
@@ -573,6 +608,18 @@ class Registry:
             total = self._one("SELECT external_trials FROM families WHERE name = ?", (family,))[0]
             self._event("family.external_trials", "family", family, {"added": n, "total": total, "note": note})
         return int(total)
+
+    def ensure_external_trials(self, family: str, at_least: int, note: str) -> int:
+        """Raise a family's declared outside trials to ``at_least`` (idempotent, never lowers it).
+
+        For sources that state how many configurations they tried but did not keep: re-importing
+        the same declaration does not add the trials again.
+        """
+        self.ensure_family(family)
+        current = int(self._one("SELECT external_trials FROM families WHERE name = ?", (family,))[0])
+        if at_least > current:
+            return self.declare_external_trials(family, int(at_least) - current, note)
+        return current
 
     def get_family(self, name: str) -> dict[str, Any]:
         row = self._one("SELECT * FROM families WHERE name = ?", (name,))
@@ -764,6 +811,26 @@ class Registry:
             self._event("experiment.invalidated", "experiment", experiment_id, {"reason": reason})
             self.conn.execute("INSERT INTO notes(experiment_id, author, text, created_at) VALUES(?,?,?,?)",
                               (experiment_id, self.researcher, f"Invalidated: {reason}", self.now()))
+        return self.get_experiment(experiment_id)
+
+    def supersede_experiment(self, experiment_id: str, replacement_id: str, reason: str) -> Experiment:
+        """Retire a finished experiment whose source result was replaced (e.g. a repository re-ran it).
+
+        The record is kept, frozen as it was, with status ``invalidated`` and verdict ``superseded``; it
+        drops out of its family's trial count, where the replacement takes its place.
+        """
+        self.get_experiment(replacement_id)
+        with db.transaction(self.conn):
+            cur = self.conn.execute(
+                "UPDATE experiments SET status = 'invalidated', verdict = 'superseded' WHERE id = ?"
+                " AND status IN ('completed', 'failed')", (experiment_id,))
+            if cur.rowcount != 1:
+                raise RegistryError(f"{experiment_id} is not a finished experiment that can be superseded")
+            self._event("experiment.superseded", "experiment", experiment_id,
+                        {"replacement": replacement_id, "reason": reason})
+            self.conn.execute("INSERT INTO notes(experiment_id, author, text, created_at) VALUES(?,?,?,?)",
+                              (experiment_id, self.researcher, f"Superseded by {replacement_id}: {reason}",
+                               self.now()))
         return self.get_experiment(experiment_id)
 
     def get_experiment(self, experiment_id: str) -> Experiment:

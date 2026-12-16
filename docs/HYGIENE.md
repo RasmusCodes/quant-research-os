@@ -21,7 +21,8 @@ not hide the warning).
 | `AMENDED_TESTED_ON_SEEN_DATA` | critical, integrity | experiment | a version written after results is tested on windows already examined under earlier versions (a fresh holdout does not count as seen) |
 | `NONREPRODUCIBLE` | critical, integrity | experiment | the latest re-run produced a different result (or failed) |
 | `DATA_INTEGRITY` | critical, integrity | experiment | a dataset version's stored bytes no longer match their hash |
-| `NOT_PREREGISTERED` | warning | experiment | no hypothesis, or it was registered after the run started (imported runs without a declared start time cannot be shown to be pre-registered) |
+| `NOT_PREREGISTERED` | warning | experiment | no hypothesis, or it was registered after the run started (imported runs without a declared start time cannot be shown to be pre-registered), and no earlier dated claim from the source |
+| `PREREG_CLAIMED` | info | experiment | the source dates the hypothesis's pre-registration strictly before the run (e.g. the git commit that first added its id to a pre-registration document); qros did not witness it, so the preregistration gate shows *claimed*, not *pass* |
 | `EXCESSIVE_TUNING` | warning (critical when the best in-sample Sharpe is no higher than the noise hurdle) | family | 20 or more trials in the family |
 | `SIGNIFICANCE_LOST_AFTER_DEFLATION` | warning | experiment | PSR >= 0.95 alone but DSR < 0.95 |
 | `HIGH_PBO` | warning (critical above 0.5) | family | PBO > 0.25 |

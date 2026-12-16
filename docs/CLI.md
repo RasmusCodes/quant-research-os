@@ -29,10 +29,11 @@
 | `qros warnings [--severity S] [--all] [--json]` / `qros ack W-00001 NOTE` | list / acknowledge warnings |
 | `qros ingest MANIFEST... [--no-verify]` | ingest run manifests from other repositories |
 | `qros adapter NAME ROOT [--limit N] [--experiments a,b]` / `--list` | ingest a known project layout |
+| `qros sync [CONNECTIONS] [--only NAME ...] [--dry-run] [--retry-failed] [--no-validate] [--dashboard [DIR]] [--status] [--show-failures N] [--json]` | bring every connected repository into the registry the connections file names (default `connections.toml` or `$QROS_CONNECTIONS`); see [INTEGRATION.md](INTEGRATION.md#5-connections-and-sync-many-repositories-one-registry) |
 | `qros dashboard [--out DIR] [--serve] [--port 8765] [--open]` | export (and serve) the dashboard |
 | `qros demo [--out DIR] [--quick] [--seed N]` | build the synthetic demo project |
 | `qros toy [--seed 7] [--lookback 20] [--cost-bps 5]` | run the browser-reproducible toy and print its hashes |
 | `qros audit [--entity ID] [--limit N]` | show the audit log |
 
-Exit codes: 0 success, 1 a failed check (`verify`, `data verify`, `reproduce` mismatch), 2 a usage or
-lookup error.
+Exit codes: 0 success, 1 a failed check (`verify`, `data verify`, `reproduce` mismatch) or a sync
+connection that could not be read, 2 a usage or lookup error.

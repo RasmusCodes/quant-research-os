@@ -22,6 +22,9 @@ if TYPE_CHECKING:  # pragma: no cover
 RULES: dict[str, tuple[str, str, str]] = {
     "NOT_PREREGISTERED": ("warning", "Hypothesis not pre-registered",
                           "Without a hypothesis locked before the run, the question can be chosen after the answer."),
+    "PREREG_CLAIMED": ("info", "Pre-registration claimed by the source",
+                       "The source repository dates its pre-registration before this run; qros did not witness it, "
+                       "so the claim rests on the source's own record (for example its git history)."),
     "PIT_VIOLATION": ("critical", "Look-ahead: data used before it was available",
                       "Rows whose availability time is after the decision time leak future information."),
     "SURVIVORSHIP_BIAS": ("warning", "Survivorship-biased dataset",
@@ -121,12 +124,42 @@ def run_started_at(reg: "Registry", exp: "Experiment") -> str | None:
 
 
 def is_preregistered(reg: "Registry", exp: "Experiment") -> bool | None:
-    """None without a hypothesis; otherwise whether it was registered before the run started."""
+    """None without a hypothesis; otherwise whether it was registered (in this registry) before the run started."""
     if not exp.hypothesis_id:
         return None
     hyp = reg.get_hypothesis(exp.hypothesis_id)
     start = run_started_at(reg, exp)
     return bool(hyp.registered_at and start and hyp.registered_at <= start)
+
+
+def evidence_text(evidence: dict[str, Any] | None) -> str:
+    """One line describing a pre-registration claim's evidence."""
+    ev = evidence or {}
+    if ev.get("kind") == "git" and ev.get("commit"):
+        where = f" of {ev['path']}" if ev.get("path") else ""
+        return f"git commit {str(ev['commit'])[:10]}{where}"
+    return str(ev.get("source") or ev.get("note") or "no evidence recorded")
+
+
+def preregistration_status(reg: "Registry", exp: "Experiment") -> tuple[str | None, dict[str, Any]]:
+    """How the run's hypothesis was registered relative to the run.
+
+    ``None`` without a hypothesis; ``"verified"`` when this registry locked it before the run started;
+    ``"claimed"`` when only the source dates its registration before the run (imported hypotheses:
+    the claim and its evidence are recorded, not witnessed); ``"not"`` otherwise.
+    """
+    if not exp.hypothesis_id:
+        return None, {}
+    hyp = reg.get_hypothesis(exp.hypothesis_id)
+    start = run_started_at(reg, exp)
+    details: dict[str, Any] = {"hypothesis": hyp.id, "registered_at": hyp.registered_at, "run_started_at": start,
+                               "claimed_registered_at": hyp.claimed_registered_at}
+    if hyp.registered_at and start and hyp.registered_at <= start:
+        return "verified", details
+    # Strictly before: a pre-registration committed together with the results is no evidence of order.
+    if hyp.claimed_registered_at and start and hyp.claimed_registered_at < start:
+        return "claimed", {**details, "evidence": hyp.claim or {}}
+    return "not", details
 
 
 def evaluated_windows(exp: "Experiment", holdout: tuple[str, str] | None) -> list[tuple[str, str]]:
@@ -151,19 +184,25 @@ def experiment_findings(reg: "Registry", exp: "Experiment", stats: dict[str, Any
     out: list[Finding] = []
 
     # pre-registration
-    if not exp.hypothesis_id:
+    prereg, info = preregistration_status(reg, exp)
+    if prereg is None:
         out.append(_f("NOT_PREREGISTERED", "No hypothesis is linked to this experiment.", scope, **kw))
-    elif not is_preregistered(reg, exp):
-        hyp = reg.get_hypothesis(exp.hypothesis_id)
-        start = run_started_at(reg, exp)
+    elif prereg == "claimed":
+        out.append(_f("PREREG_CLAIMED", f"{info['hypothesis']} is pre-registered according to its source "
+                      f"({evidence_text(info.get('evidence'))}, dated {str(info['claimed_registered_at'])[:10]}), before "
+                      f"this run's declared start ({str(info['run_started_at'])[:10]}). qros did not witness the "
+                      "registration.", scope, details=info, **kw))
+    elif prereg == "not":
+        hid, start, claimed = info["hypothesis"], info["run_started_at"], info.get("claimed_registered_at")
         if start is None:
-            msg = (f"{hyp.id} cannot be shown to pre-date this run: the run was imported without a declared start "
+            msg = (f"{hid} cannot be shown to pre-date this run: the run was imported without a declared start "
                    "time, so its results may have been known when the hypothesis was registered.")
+        elif claimed:
+            msg = (f"The source dates {hid}'s registration {claimed[:10]}, after this run's declared start "
+                   f"({start[:10]}).")
         else:
-            msg = (f"{hyp.id} was registered {hyp.registered_at or 'never'}, after this experiment started "
-                   f"({start}).")
-        out.append(_f("NOT_PREREGISTERED", msg, scope, details={"registered_at": hyp.registered_at,
-                                                               "run_started_at": start}, **kw))
+            msg = f"{hid} was registered {info['registered_at'] or 'never'}, after this experiment started ({start})."
+        out.append(_f("NOT_PREREGISTERED", msg, scope, details=info, **kw))
 
     # point-in-time audit
     audits = meta.get("pit_audit") or []
@@ -353,11 +392,17 @@ def holdout_findings(reg: "Registry") -> list[tuple[str, list[Finding]]]:
     out = []
     for ho in reg.list_holdouts():
         scope = f"holdout:{ho.id}"
-        n = len(reg.holdout_accesses(ho.id))
+        accesses = reg.holdout_accesses(ho.id)
+        n = len(accesses)
         items = []
         if n > ho.max_touches:
-            items.append(_f("HOLDOUT_OVERUSE", f"Holdout {ho.name} ({ho.start}..{ho.end}) was evaluated {n} times; "
-                            f"the limit is {ho.max_touches}.", scope, details={"touches": n, "limit": ho.max_touches}))
+            runs = sum(1 for a in accesses if a["experiment_id"])
+            declared = n - runs   # looks a source recorded in its own ledger, outside this registry
+            parts = f" ({runs} experiment{'s' if runs != 1 else ''} and {declared} earlier look" \
+                    f"{'s' if declared != 1 else ''} recorded by the source)" if declared else ""
+            items.append(_f("HOLDOUT_OVERUSE", f"Holdout {ho.name} ({ho.start}..{ho.end}) was evaluated {n} times"
+                            f"{parts}; the limit is {ho.max_touches}.", scope,
+                            details={"touches": n, "limit": ho.max_touches, "declared": declared}))
         out.append((scope, items))
     return out
 

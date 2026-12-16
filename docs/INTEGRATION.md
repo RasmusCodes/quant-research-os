@@ -1,7 +1,7 @@
 # Integrating another repository
 
 A project can report its experiments to quant-research-os without merging code bases. Pick the path
-that fits; all four end in the same registry records, metrics, validation and warnings.
+that fits; all of them end in the same registry records, metrics, validation and warnings.
 
 | Path | Use when | Dependency on qros |
 |---|---|---|
@@ -9,6 +9,7 @@ that fits; all four end in the same registry records, metrics, validation and wa
 | 2. Tracking API | the backtest runs in your own code or a notebook | the project imports qros |
 | 3. Run manifests | any language (Rust, C++, Julia...) or no qros dependency wanted | none: write JSON + CSV |
 | 4. Project adapters | the project already writes outputs in a known layout | none at all |
+| 5. Connections and sync | many repositories feed one central registry, kept current | none at all |
 
 ## 1. Managed runs (strongest guarantees)
 
@@ -73,8 +74,9 @@ A run writes its per-period returns and a `qros-run.json` manifest
 1. checks the manifest against the schema rules and **verifies every declared SHA-256**, refusing the
    run if a file changed;
 2. registers each input as a dataset version (stored, or by hash only for large or licensed files);
-3. links or imports the hypothesis (an imported pre-registration date is kept as a note; qros uses its
-   own registration time, and a run without a declared `started_at` cannot be shown to be
+3. links or imports the hypothesis (an imported pre-registration date, `registered_at_claimed`, is kept
+   as the source's claim and shown as *claimed* when it precedes the run; only registration in qros
+   before the run passes the gate, and a run without a declared `started_at` cannot be shown to be
    pre-registered);
 4. recomputes every metric from the returns file with the same code as native runs, validates the
    run against its family, and raises warnings.
@@ -116,13 +118,104 @@ qros adapter hft-sim ../hft-sim
 
 | Adapter | Reads | Notes |
 |---|---|---|
-| `rl-trading-lab` | `runs/<experiment>/<run>/{config.json, eval.json, ledger_test.csv}` | one family per run group; `ret` is the net return; holdout runs open the project's 2019+ holdout |
+| `rl-trading-lab` | `runs/<experiment>/<run>/{config.json, eval.json, ledger_test.csv}` | one family per run group; `ret` is the net return; a run on several instruments (one book each, dates repeated) is scored on the equal-weight combination of its books, as the project's `test_ew_*` statistics; holdout runs open the project's 2019+ holdout |
 | `statarb` | `results/dashboard/{books.json, daily_*.parquet}`, `reports/NN_preregistration.md` | one family per note; pre-registrations imported as hypotheses (their dates kept as claims) |
 | `sports-quant` | `outputs/<league>/backtest_paths.parquet` | daily returns from bankroll paths |
 | `hft-sim` | `reports/rqN.manifests.json`, `python/.cache/*.json` | scalar per-agent P&L; reproducible by re-running the recorded `hftsim run` command and comparing the event digest |
 
 Writing a new adapter: subclass `qros.adapters.projects.ProjectAdapter`, implement `discover(root)`
 to yield `(manifest_dict, base_dir, frames)` tuples, and register it in `ADAPTERS`.
+
+## 5. Connections and sync (many repositories, one registry)
+
+A connections file lists each repository, the adapter that reads it and the adapter's options; no
+code is needed for the common layouts. `qros sync` reads every repository (read-only), registers what
+is new or changed, and re-validates the affected families, so trial counts and multiple-testing
+adjustments always span everything the registry has seen. A complete file:
+[`examples/connections.example.toml`](../examples/connections.example.toml).
+
+```toml
+title = "Research registry"
+registry = "registry"            # relative to this file
+dashboard = "dashboard"          # `qros sync --dashboard` writes the static site here
+
+[[connection]]
+name = "weather-lab"
+adapter = "rts-sdk"              # results/rts_experiments.json
+root = "../weather-lab"
+[connection.options]
+key_sub = [['[-+]?\d+\.\d+%?', '#']]                         # names quote results: mask the numbers
+metrics_prefer = { p_value = ["p_unadjusted", "p_value"] }   # qros adjusts the raw p itself
+
+[[connection]]
+name = "portfolio-lab"
+adapter = "returns-table"        # one experiment per return series, re-scored by qros
+root = "../portfolio-lab"
+[connection.options]
+files = ["results/E*/returns_*.csv"]
+file_pattern = 'results/(?P<exp>E\d+)/returns_(?P<variant>[a-z_]+)\.csv$'
+family = "{project}/{exp}-{variant}"
+periods_per_year = 12
+```
+
+```
+qros sync connections.toml --dry-run     # what would change; every record is checked, nothing written
+qros sync connections.toml --dashboard   # sync, re-validate, rebuild the dashboard
+qros sync connections.toml --status      # per connection: records, current, missing, failed, superseded
+qros sync connections.toml --only portfolio-lab --retry-failed
+```
+
+Generic adapters (templates are Python `str.format` strings over a record's fields; `{field:.8}` cuts
+text):
+
+| Adapter | Reads | One experiment per |
+|---|---|---|
+| `rts-sdk` | the research-terminal SDK log `results/rts_experiments.json` | logged result (its metrics, period, hypothesis id, verdict) |
+| `metrics-table` | rows of CSV, TSV, Parquet, JSON or JSONL (`json_path` selects a list or an object of records) | row: reported statistics |
+| `returns-table` | return series: `wide`, `single`, `long` or `json` layouts (JSON series as an object or a list named by `series_name`) | series: qros recomputes Sharpe, DSR, PBO and out-of-sample tests |
+| `manifests` | run manifests the repository writes itself | manifest |
+
+Options shared by all of them:
+
+| Option | Meaning |
+|---|---|
+| `files`, `file_pattern` | globs under the root; named regex groups become fields (`(?P<exp>E\d+)`) |
+| `include`, `exclude` | `{field: regex}` (all must match) or a list of them (any may match) |
+| `name`, `key`, `key_sub`, `key_pattern` | the experiment's name and its stable identity in the source |
+| `family`, `family_trials` | the multiple-testing family; configurations the source tried and did not keep (`{family = {external = N, note = "..."}}`) |
+| `hypothesis`, `hypothesis_pattern`, `hypothesis_sub`, `prereg` | the source's hypothesis id, how to extract it, how to map it to the pre-registration's numbering, which documents hold it |
+| `metrics`, `metrics_rename`, `metrics_prefer` | which numbers to keep and what to call them (`p_value`, `t_stat`, `sharpe`, `n_obs` are understood) |
+| `columns_rename` | tables: rename columns first (`{"Unnamed: 0" = "method"}`) |
+| `periods` / `period`, `periods_per_year` | train and test windows, fixed or templated (`["{start}", "{end}"]`), or a period label such as "2015-2026" |
+| `holdout` | `{name, start, end, max_touches, opened = auto, ledger = {path, at, purpose, skip_latest}}`: the source's own record of earlier looks counts against the holdout |
+| `data` | datasets behind the results, declared by name (qros holds no copy or hash; `licensed = true` keeps them out of anything published) |
+| `notes`, `tags`, `overrides` | text added to each record; per-record options (`[{match = {...}, set = {...}}]`) |
+
+The `manifests` adapter also takes `data_hash_mismatch`. A data file a manifest declares by path and
+hash, whose hash on disk differs, fails the record by default (`"fail"`); the error says when the only
+difference is line endings (a checkout with another `core.autocrlf`). `"declared"` records such runs at
+the version their manifest declares instead, as for a manifest that gives a hash without a path, and
+says so in the experiment's notes and the sync's warnings. Use it for a repository whose inputs changed
+after the runs it exported (a recalibration not re-run yet); its re-exported manifests supersede those
+records at the next sync.
+
+What a sync does with each record it finds:
+
+- **new**: ingested and validated like any run;
+- **unchanged** (same content hash; run times, names and notes do not count): left alone;
+- **changed**: the new version is ingested and the old experiment **superseded** (kept, frozen, out
+  of the trial count); if the configuration changed as well, the replaced one still counts as a trial;
+- **gone** from the source: kept and still counted, marked missing;
+- **failing**: recorded with its error and retried when its content changes (or `--retry-failed`); a
+  record that never succeeded keeps only its latest failed attempt current, and its first success
+  supersedes that attempt (a record that succeeded before keeps that version until a new one ingests);
+- **skipped**: a source record with no numbers to validate (reported as a warning).
+
+Imported hypotheses are registered in qros when first seen. A hypothesis the source dated earlier (the
+git commit that first added its id to a pre-registration document) carries that date as a **claim**:
+the pre-registration gate shows *claimed* when the claim precedes the run and *pass* only for
+registration in qros before the run. A registry built by `qros sync` holds whatever the sources
+derived from their data; keep it local when any source uses licensed data.
 
 ## Checklist for a new integration
 

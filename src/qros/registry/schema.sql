@@ -1,4 +1,4 @@
--- qros registry schema, version 1.
+-- qros registry schema, version 2 (v1 registries are upgraded in place by qros.registry.db.migrate).
 -- Timestamps are UTC ISO-8601 strings; JSON columns hold canonical JSON (sorted keys).
 -- Append-only tables are enforced with triggers, so history cannot be edited through SQL either.
 
@@ -92,7 +92,9 @@ CREATE TABLE hypotheses (
     registered_at     TEXT,                     -- pre-registration lock time
     current_version   INTEGER NOT NULL DEFAULT 1,
     status_note       TEXT,
-    status_updated_at TEXT
+    status_updated_at TEXT,
+    claimed_registered_at TEXT,                 -- v2: registration time claimed by an imported source (not witnessed)
+    claim_json        TEXT                      -- v2: the evidence for that claim, e.g. the git commit of the document
 );
 
 CREATE TABLE hypothesis_versions (
@@ -262,6 +264,42 @@ CREATE TABLE reproductions (
     max_abs_diff     REAL,
     environment_json TEXT,
     note             TEXT
+);
+
+-- ------------------------------------------------------------------ connected repositories (v2, qros sync)
+
+CREATE TABLE sync_sources (
+    source_key    TEXT PRIMARY KEY,             -- <connection>::<run key>
+    connection    TEXT NOT NULL,
+    project       TEXT,
+    adapter       TEXT NOT NULL,
+    run_key       TEXT NOT NULL,
+    content_hash  TEXT NOT NULL,                -- what the source reported last time (spec + results)
+    experiment_id TEXT REFERENCES experiments(id),
+    status        TEXT NOT NULL,                -- current | missing | failed
+    first_seen    TEXT NOT NULL,
+    last_seen     TEXT NOT NULL,
+    last_changed  TEXT NOT NULL,
+    versions      INTEGER NOT NULL DEFAULT 1,   -- experiments created for this source so far
+    error         TEXT
+);
+CREATE INDEX idx_sync_sources_connection ON sync_sources(connection);
+
+CREATE TABLE sync_runs (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    connection  TEXT NOT NULL,
+    project     TEXT,
+    adapter     TEXT NOT NULL,
+    root        TEXT,
+    started_at  TEXT NOT NULL,
+    finished_at TEXT,
+    discovered  INTEGER NOT NULL DEFAULT 0,
+    added       INTEGER NOT NULL DEFAULT 0,
+    changed     INTEGER NOT NULL DEFAULT 0,
+    unchanged   INTEGER NOT NULL DEFAULT 0,
+    missing     INTEGER NOT NULL DEFAULT 0,
+    failed      INTEGER NOT NULL DEFAULT 0,
+    error       TEXT
 );
 
 -- ------------------------------------------------------------------ audit log (hash chain)

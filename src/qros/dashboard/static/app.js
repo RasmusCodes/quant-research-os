@@ -46,6 +46,7 @@
   const VERDICT = {
     robust: ["check", "Robust"], fragile: ["alert", "Fragile"], "no-edge": ["minus", "No edge"], invalid: ["x", "Invalid"],
     insufficient: ["help", "Insufficient data"], running: ["minus", "Running"], failed: ["x", "Failed"],
+    superseded: ["minus", "Superseded"],
   };
   function verdictBadge(v) {
     const [ic, label] = VERDICT[v] || ["minus", v || "–"];
@@ -56,7 +57,7 @@
   const STATUS = { supported: "check", rejected: "minus", abandoned: "x", inconclusive: "help", registered: "minus", draft: "minus" };
   function statusBadge(st) { return h("span", { class: `badge badge--${st}` }, icon(STATUS[st] || "minus"), st.charAt(0).toUpperCase() + st.slice(1)); }
   function gate(status) {
-    const map = { pass: ["check", "Pass"], fail: ["x", "Fail"], na: ["minus", "n/a"], info: ["info", "Info"] };
+    const map = { pass: ["check", "Pass"], fail: ["x", "Fail"], na: ["minus", "n/a"], info: ["info", "Info"], claimed: ["info", "Claimed"] };
     const [ic, label] = map[status] || ["minus", status];
     return h("span", { class: `gate gate--${status}` }, icon(ic, 13), label);
   }
@@ -235,7 +236,13 @@
     const verdictCount = (v) => exps.filter((e) => e.verdict === v).length;
     const critical = idx.warnings.filter((w) => w.severity === "critical").length;
     const root = h("div", { class: "stack" });
-    const counts = `${idx.registry.hypotheses} hypotheses, ${idx.registry.experiments} experiments and ${idx.versions.length} dataset versions, all recorded by the research OS as the work happened.`;
+    const ingested = idx.experiments.filter((e) => e.source === "ingested").length;
+    const repos = new Set((idx.sync || []).map((c) => c.project)).size;
+    const how = idx.demo ? "all recorded by the research OS as the work happened"
+      : ingested && ingested === idx.experiments.length ? (repos ? `imported from ${repos} repositories by qros sync and validated together here` : "imported from other repositories and validated here")
+      : ingested ? `${fmt.int(ingested)} of the experiments imported from other repositories`
+      : "recorded by the research OS";
+    const counts = `${idx.registry.hypotheses} hypotheses, ${idx.registry.experiments} experiments and ${idx.versions.length} dataset versions, ${how}.`;
     const caught = [["PIT_VIOLATION", "a look-ahead join"], ["SURVIVORSHIP_BIAS", "a survivor-only universe"], ["UNADJUSTED_PRICES", "unadjusted prices"],
       ["HYPOTHESIS_AMENDED_AFTER_RESULTS", "a hypothesis rewritten after its results"], ["HOLDOUT_OVERUSE", "a holdout used too often"], ["NONREPRODUCIBLE", "a result that did not reproduce"]]
       .filter(([code]) => idx.warnings.some((w) => w.code === code)).map(([, text]) => text);
@@ -252,13 +259,24 @@
       tile("Critical warnings", String(critical), `${idx.warnings.length} active in total`));
     root.appendChild(tiles);
     if (idx.demo) root.appendChild(truthCard(exps));
+    if (idx.sync && idx.sync.length) root.appendChild(connectionsCard(idx.sync));
     root.appendChild(h("h2", { class: "section-title", text: "Start here" }));
     root.appendChild(h("p", { class: "section-sub", text: "Each card opens the evidence for one lesson: the record, the checks and the warnings." }));
     root.appendChild(tour());
     root.appendChild(h("h2", { class: "section-title", text: "Research log" }));
-    root.appendChild(h("p", { class: "section-sub", text: "Built from the registry's own records. Timestamps are simulated for the demo (January to March 2025)." }));
+    root.appendChild(h("p", { class: "section-sub", text: idx.demo ? "Built from the registry's own records. Timestamps are simulated for the demo (January to March 2025)." : "Built from the registry's own records." }));
     root.appendChild(card("What happened, in order", null, researchLog()));
     return root;
+  }
+  function connectionsCard(rows) {
+    const total = rows.reduce((n, r) => n + (r.current || 0), 0);
+    const body = rows.map((r) => h("tr", null, td(r.connection, "mono small"), td(r.project, "small"), td(r.adapter, "small"),
+      h("td", { class: "num", text: fmt.int(r.current || 0) }), h("td", { class: "num", text: fmt.int(r.missing || 0) }),
+      h("td", { class: "num", text: fmt.int(r.failed || 0) }), h("td", { class: "num", text: fmt.int(r.superseded || 0) }),
+      td(r.last_sync ? when(r.last_sync) : "–", "small"), td(r.last_error || "", "small")));
+    return card("Connected repositories", `${rows.length} connections, ${fmt.int(total)} current records (read-only; qros sync)`,
+      table([{ label: "Connection" }, { label: "Project" }, { label: "Adapter" }, { label: "Current", num: true }, { label: "Missing", num: true },
+        { label: "Failed", num: true }, { label: "Superseded", num: true }, { label: "Last sync" }, { label: "Error" }], body));
   }
   function tile(label, value, note) { return h("div", { class: "tile" }, h("div", { class: "tile__label", text: label }), h("div", { class: "tile__value", text: value }), note ? h("div", { class: "tile__note", text: note }) : null); }
   function truthCard(exps) {
@@ -284,25 +302,27 @@
   function tour() {
     const idx = state.index;
     const items = [];
+    // The demo's planted cases get their story; any other registry is described by its own warnings.
+    const said = (w, demoText) => (idx.demo ? demoText : w.message);
     const robust = idx.experiments.find((e) => e.verdict === "robust");
-    if (robust) items.push([`#/exp/${robust.id}`, "The result that survives", `${robust.id}: ${robust.name}. Pre-registered, deflated for its trials, confirmed on the sealed holdout.`]);
+    if (robust) items.push([`#/exp/${robust.id}`, "The result that survives", `${robust.id}: ${robust.name}. ${idx.demo ? "Pre-registered, deflated for its trials, confirmed on the sealed holdout." : "Passes every core check that applies."}`]);
     const fragile = idx.experiments.filter((e) => e.verdict === "fragile").sort((x, y) => (metric(y, "is", "sharpe") || 0) - (metric(x, "is", "sharpe") || 0))[0];
-    if (fragile) items.push([`#/exp/${fragile.id}`, "Attractive, but fragile", `${fragile.name}: in-sample Sharpe ${fmt.num(metric(fragile, "is", "sharpe"))}, out of sample ${fmt.num(metric(fragile, "oos", "sharpe"))}.`]);
+    if (fragile) items.push([`#/exp/${fragile.id}`, "Attractive, but fragile", metric(fragile, "is", "sharpe") != null ? `${fragile.name}: in-sample Sharpe ${fmt.num(metric(fragile, "is", "sharpe"))}, out of sample ${fmt.num(metric(fragile, "oos", "sharpe"))}.` : `${fragile.name}: ${fragile.verdict_reason || "fails a core check"}.`]);
     const pit = findWarning("PIT_VIOLATION");
-    if (pit) items.push([`#/exp/${pit.experiment_id}`, "Look-ahead, caught from the rows used", "Fundamentals joined on the period end instead of the publication date."]);
+    if (pit) items.push([`#/exp/${pit.experiment_id}`, "Look-ahead, caught from the rows used", said(pit, "Fundamentals joined on the period end instead of the publication date.")]);
     const hark = findWarning("HYPOTHESIS_AMENDED_AFTER_RESULTS");
-    if (hark) items.push([`#/hyp/${hark.hypothesis_id}`, "A hypothesis rewritten after the results", "The prediction flipped sign after the first test, and was then 'confirmed' on the same data."]);
+    if (hark) items.push([`#/hyp/${hark.hypothesis_id}`, "A hypothesis rewritten after the results", said(hark, "The prediction flipped sign after the first test, and was then 'confirmed' on the same data.")]);
     const bigFam = idx.families.slice().sort((x, y) => (y.counts.total || 0) - (x.counts.total || 0))[0];
-    if (bigFam) items.push([`#/family/${encodeURIComponent(bigFam.name)}`, `${bigFam.counts.total} tries at one idea`, "The sweep, the deflated Sharpe ratio and the probability of backtest overfitting."]);
+    if (bigFam) items.push([`#/family/${encodeURIComponent(bigFam.name)}`, `${bigFam.counts.total} tries at one idea`, idx.demo ? "The sweep, the deflated Sharpe ratio and the probability of backtest overfitting." : `${bigFam.name}: its trial count, the deflated Sharpe ratios and the probability of backtest overfitting.`]);
     const ho = findWarning("HOLDOUT_OVERUSE");
-    if (ho) items.push(["#/hygiene", "A holdout looked at too often", "Three looks were allowed; the ledger records every one."]);
+    if (ho) items.push(["#/hygiene", "A holdout looked at too often", said(ho, "Three looks were allowed; the ledger records every one.")]);
     const surv = findWarning("SURVIVORSHIP_BIAS");
     if (surv) {
       const fam = M.exp[surv.experiment_id] && M.exp[surv.experiment_id].family;
       const other = idx.experiments.find((e) => e.family === fam && e.id !== surv.experiment_id);
-      items.push([`#/compare/${surv.experiment_id}${other ? "," + other.id : ""}`, "Survivorship bias, side by side", "The same rule on today's survivors and on every firm ever listed."]);
+      items.push([`#/compare/${surv.experiment_id}${other ? "," + other.id : ""}`, "Survivorship bias, side by side", said(surv, "The same rule on today's survivors and on every firm ever listed.")]);
     }
-    items.push(["#/reproduce", "Reproduce an experiment in your browser", "Your browser re-runs a recorded experiment and checks its SHA-256 against the registry."]);
+    if (idx.toy && idx.toy.length) items.push(["#/reproduce", "Reproduce an experiment in your browser", "Your browser re-runs a recorded experiment and checks its SHA-256 against the registry."]);
     items.push(["#/audit", "Verify the audit log", "Recompute the hash chain over every recorded event, then tamper with one."]);
     return h("div", { class: "tour" }, ...items.map(([href, t, d], i) => h("a", { href }, h("div", { class: "n", text: String(i + 1).padStart(2, "0") }), h("div", { class: "t", text: t }), h("div", { class: "d", text: d }))));
   }
@@ -580,11 +600,14 @@
   }
   function hypothesisCard(e, hyp) {
     const v = hyp.versions.find((x) => x.version === e.hypothesis_version) || hyp.versions[0];
-    const pre = e.gates && e.gates.preregistered ? e.gates.preregistered[0] === "pass" : hyp.registered_at && hyp.registered_at <= (e.started || "");
+    const status = e.gates && e.gates.preregistered ? e.gates.preregistered[0] : null;
+    const pre = status ? status === "pass" : hyp.registered_at && hyp.registered_at <= (e.started || "");
+    const preText = pre ? "yes, before the run" : status === "claimed" ? "claimed by the source, dated before the run (not registered in qros beforehand)" : "no";
+    const claim = hyp.claimed_registered_at ? [["Source's dated record", `${when(hyp.claimed_registered_at)}${hyp.evidence ? ` (${hyp.evidence})` : ""}`]] : [];
     return card("Hypothesis tested", `${hyp.id}, version ${v.version} of ${hyp.versions.length}`,
       h("p", null, h("b", { text: hyp.title + ". " }), v.statement),
-      kv([["Registered", hyp.registered_at ? when(hyp.registered_at) : "never"], ["Experiment started", when(e.started)],
-        ["Pre-registered?", pre ? "yes, before the run" : "no"], ["Prediction", v.prediction ? JSON.stringify(v.prediction) : "–"],
+      kv([["Registered", hyp.registered_at ? when(hyp.registered_at) : "never"], ...claim, ["Experiment started", when(e.started)],
+        ["Pre-registered?", preText], ["Prediction", v.prediction ? JSON.stringify(v.prediction) : "–"],
         ["Criteria", v.criteria ? v.criteria.map((c) => `${c.metric} ${c.op} ${c.value}`).join("; ") : "–"], ["Text hash", hashNode(v.text_sha256, 16)]]),
       h("p", { class: "small", style: "margin-top:8px" }, a(`#/hyp/${hyp.id}`, "Full hypothesis history")));
   }
@@ -1053,6 +1076,7 @@
       document.getElementById("app").replaceChildren(h("div", { class: "callout callout--bad" }, h("b", { text: "Could not load data/index.json. " }), String(err.message || err)));
       return;
     }
+    if (!state.index.demo && state.index.title) document.title = state.index.title;
     shell();
     if (state.embed) {
       syncParentTheme();

@@ -87,7 +87,7 @@ qros dashboard --serve
   significance adjusted for every trial evaluated on the test window, the deflated Sharpe ratio,
   probability of backtest overfitting (CSCV), stationary-bootstrap intervals, Holm, Hochberg, BH and BY
   corrections, the Sharpe haircut, parameter-plateau and cost sensitivity, regime analysis.
-- **Research-hygiene warnings**: 26 rules, including look-ahead, survivorship, unadjusted prices,
+- **Research-hygiene warnings**: 27 rules, including look-ahead, survivorship, unadjusted prices,
   undeclared or excessive holdout use, hypotheses rewritten after results, excessive tuning,
   non-reproducible results. See [docs/HYGIENE.md](docs/HYGIENE.md).
 - **A transparent verdict**: robust, fragile, no edge, invalid or insufficient, from a scorecard
@@ -98,7 +98,10 @@ qros dashboard --serve
   ([schema](schemas/run-manifest.schema.json)), a single-file stdlib emitter
   ([integrations/python/qros_emit.py](integrations/python/qros_emit.py)), a zero-dependency Rust crate
   ([integrations/rust/qros-manifest](integrations/rust/qros-manifest)), and adapters for existing
-  project layouts. See [docs/INTEGRATION.md](docs/INTEGRATION.md).
+  project layouts. `qros sync` keeps one central registry current with many repositories from a
+  connections file ([example](examples/connections.example.toml)): read-only, changed results
+  superseded rather than overwritten, sources' own pre-registration dates kept as claims. See
+  [docs/INTEGRATION.md](docs/INTEGRATION.md).
 - **Dashboard**: a static, dependency-free web app over a registry export (experiment history, model
   comparisons, equity curves, drawdowns, Sharpe distributions, parameter heatmaps, PBO, hypotheses,
   lineage, warnings, in-browser reproduction and audit-chain verification).
@@ -132,7 +135,8 @@ src/qros/data/         point-in-time access, corporate actions, quality profiles
 src/qros/validation/   metrics, Sharpe inference, bootstrap, multiple testing, PBO, splits, sensitivity, regimes, scorecard
 src/qros/hygiene/      research-hygiene rules
 src/qros/backtest/     BacktestResult, reference engine, cost models, risk statistics
-src/qros/adapters/     run manifests and project adapters
+src/qros/adapters/     run manifests, project adapters and the generic (configurable) adapters
+src/qros/sync.py       connections file, sync ledger, supersede and re-validation
 src/qros/dashboard/    export + static web app
 src/qros/examples/     synthetic market, demo strategies, demo project, browser-reproducible toy
 integrations/          stdlib Python emitter, Rust crate

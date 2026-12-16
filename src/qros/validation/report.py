@@ -50,6 +50,10 @@ class ValidationConfig:
     pbo_splits: int = 16
     min_family_for_pbo: int = 4
     require_preregistration: bool = True
+    # An imported run whose source dates its pre-registration before the run (with recorded evidence,
+    # e.g. a git commit) shows as "claimed". By default a claim does not fail the gate; set False to
+    # accept only registrations this registry witnessed.
+    accept_claimed_preregistration: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -85,7 +89,7 @@ class FamilyContext:
 class Gate:
     key: str
     label: str
-    status: str            # pass | fail | na | info
+    status: str            # pass | fail | na | info | claimed
     value: Any = None
     threshold: Any = None
     note: str = ""
@@ -235,9 +239,32 @@ INTEGRITY_CODES = {
 }
 
 
+def preregistration_gate(preregistered: bool | None, claim: dict[str, Any] | None,
+                         config: ValidationConfig | None = None) -> Gate:
+    """The pre-registration check: pass (witnessed), claimed (the source's dated record), or fail."""
+    cfg = config or ValidationConfig()
+    label, need = "Hypothesis pre-registered", "registered before run"
+    if preregistered is None:
+        return Gate("preregistered", label, "fail", None, need, "No hypothesis is linked to this experiment.",
+                    core=cfg.require_preregistration)
+    if preregistered:
+        return Gate("preregistered", label, "pass", True, need, "Registered before the experiment started.",
+                    core=cfg.require_preregistration)
+    if claim:
+        from qros.hygiene.rules import evidence_text
+        return Gate("preregistered", label, "claimed" if cfg.accept_claimed_preregistration else "fail",
+                    str(claim.get("claimed_registered_at") or "")[:10] or None, need,
+                    f"The source dates the registration {str(claim.get('claimed_registered_at'))[:10]} "
+                    f"({evidence_text(claim.get('evidence'))}), before the run's declared start "
+                    f"{str(claim.get('run_started_at'))[:10]}; qros did not witness it.",
+                    core=cfg.require_preregistration)
+    return Gate("preregistered", label, "fail", False, need,
+                "The hypothesis was not registered before this experiment started.", core=cfg.require_preregistration)
+
+
 def scorecard(stats: dict[str, Any], *, findings: Sequence[dict[str, Any]], preregistered: bool | None,
               reproduction: str | None, holdout_touch: int | None, holdout_max: int | None,
-              config: ValidationConfig | None = None) -> list[Gate]:
+              config: ValidationConfig | None = None, prereg_claim: dict[str, Any] | None = None) -> list[Gate]:
     """Grade one experiment. ``holdout_touch`` is this experiment's look number at its holdout (1 = first).
 
     When the experiment evaluated the sealed holdout, the holdout test is the confirmatory test: its
@@ -248,17 +275,7 @@ def scorecard(stats: dict[str, Any], *, findings: Sequence[dict[str, Any]], prer
     ppy = stats["periods_per_year"]
     sig, sens, reg = stats.get("significance", {}), stats.get("sensitivity", {}), stats.get("regimes", {})
     is_d, oos_d, ho_d = stats.get("is", {}), stats.get("oos", {}), stats.get("holdout", {})
-    gates: list[Gate] = []
-
-    if preregistered is None:
-        gates.append(Gate("preregistered", "Hypothesis pre-registered", "fail", None, "registered before run",
-                          "No hypothesis is linked to this experiment.", core=cfg.require_preregistration))
-    else:
-        gates.append(Gate("preregistered", "Hypothesis pre-registered", "pass" if preregistered else "fail",
-                          preregistered, "registered before run",
-                          "Registered before the experiment started." if preregistered else
-                          "The hypothesis was not registered before this experiment started.",
-                          core=cfg.require_preregistration))
+    gates: list[Gate] = [preregistration_gate(preregistered, prereg_claim, cfg)]
 
     min_oos = cfg.min_oos_years * ppy
     holdout_evaluated = ho_d.get("n_obs", 0) > 0
@@ -399,9 +416,9 @@ def verdict(stats: dict[str, Any], gates: Sequence[Gate], findings: Sequence[dic
 
 def build_report(stats: dict[str, Any], *, findings: Sequence[dict[str, Any]], preregistered: bool | None,
                  reproduction: str | None = None, holdout_touch: int | None = None, holdout_max: int | None = None,
-                 config: ValidationConfig | None = None) -> dict[str, Any]:
+                 config: ValidationConfig | None = None, prereg_claim: dict[str, Any] | None = None) -> dict[str, Any]:
     gates = scorecard(stats, findings=findings, preregistered=preregistered, reproduction=reproduction,
-                      holdout_touch=holdout_touch, holdout_max=holdout_max, config=config)
+                      holdout_touch=holdout_touch, holdout_max=holdout_max, config=config, prereg_claim=prereg_claim)
     v, reason = verdict(stats, gates, findings, config)
     report = dict(stats)
     report["scorecard"] = [asdict(g) for g in gates]

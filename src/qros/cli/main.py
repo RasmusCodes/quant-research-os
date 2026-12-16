@@ -356,6 +356,75 @@ def cmd_adapter(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_sync(args: argparse.Namespace) -> int:
+    import os
+
+    from qros.registry.core import DB_NAME, Registry
+    from qros.sync import load_config
+    config = args.config or os.environ.get("QROS_CONNECTIONS") or "connections.toml"
+    cfg = load_config(config)
+    path = Path(args.registry) if args.registry else cfg.registry
+    scratch = None
+    if (path / DB_NAME).is_file():
+        reg = Registry.open(path)
+    elif args.status:
+        raise SystemExit(f"no registry at {path} yet; run `qros sync` once to create it")
+    elif args.dry_run:
+        import tempfile
+        scratch = tempfile.TemporaryDirectory(prefix="qros-dry-run-")
+        reg = Registry.init(Path(scratch.name) / "registry")
+        print(f"no registry at {path} yet: dry run against an empty one")
+    else:
+        reg = Registry.init(path)
+        print(f"created registry {reg.registry_id} at {path}")
+    try:
+        return _sync(args, cfg, reg, path)
+    finally:
+        if scratch is not None:
+            reg.close()
+            scratch.cleanup()
+
+
+def _sync(args: argparse.Namespace, cfg: Any, reg: Any, path: Path) -> int:
+    from qros.sync import run_sync, sync_status
+    if not args.status:
+        conns = cfg.select(args.only)
+        log = None if args.json else (lambda line: print(line, flush=True))
+        result = run_sync(reg, conns, dry_run=args.dry_run, retry_failed=args.retry_failed,
+                          validate=not args.no_validate, log=log)
+        if args.json:
+            _print(result.to_dict(), True)
+        else:
+            for c in result.connections:
+                for w in c.warnings[:5]:
+                    print(f"  warning ({c.connection}): {w}")
+                for key, err in c.failures[:args.show_failures]:
+                    print(f"  failed ({c.connection}) {key}: {err}")
+                if len(c.failures) > args.show_failures:
+                    print(f"  ... {len(c.failures) - args.show_failures} more failures in {c.connection}")
+            if args.dry_run:
+                print("dry run: nothing was written")
+            else:
+                print(f"re-validated {result.revalidated_families} families ({result.revalidated_experiments} "
+                      f"experiments); {result.seconds:.0f} s in all")
+        if args.dashboard and not args.dry_run:
+            from qros.dashboard.export import export_site
+            out = Path(args.dashboard) if isinstance(args.dashboard, str) else (cfg.dashboard or path / "dashboard")
+            export_site(reg, out, title=cfg.title)
+            print(f"dashboard written to {out}")
+        failed = any(c.error for c in result.connections)
+        return 1 if failed else 0
+    rows = sync_status(reg)
+    if args.json:
+        _print(rows, True)
+        return 0
+    print(_table([[r["connection"], r["adapter"], r["records"], r["current"], r["missing"], r["failed"],
+                   r["superseded"], (r["last_sync"] or "-")[:19], (r["last_error"] or "")[:60]] for r in rows],
+                 ["connection", "adapter", "records", "current", "missing", "failed", "superseded", "last sync",
+                  "error"]))
+    return 0
+
+
 def cmd_dashboard(args: argparse.Namespace) -> int:
     from qros.dashboard.export import export_site, serve
     reg = _registry(args)
@@ -581,6 +650,19 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--experiments", help="comma-separated run groups (rl-trading-lab)")
     s.add_argument("--list", action="store_true")
     s.set_defaults(func=cmd_adapter)
+
+    s = sub.add_parser("sync", help="bring every connected repository's results into one registry (read-only)")
+    s.add_argument("config", nargs="?", help="connections file (default: $QROS_CONNECTIONS or connections.toml)")
+    s.add_argument("--only", action="append", metavar="NAME", help="sync only this connection (repeatable)")
+    s.add_argument("--dry-run", action="store_true", help="report what would change; write nothing")
+    s.add_argument("--retry-failed", action="store_true", help="retry records that failed with unchanged content")
+    s.add_argument("--no-validate", action="store_true", help="skip re-validating the families that changed")
+    s.add_argument("--dashboard", nargs="?", const=True, metavar="DIR",
+                   help="export the dashboard afterwards (to DIR, or the file's dashboard folder)")
+    s.add_argument("--status", action="store_true", help="show each connection's records and last sync; no sync")
+    s.add_argument("--show-failures", type=int, default=5, metavar="N")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(func=cmd_sync)
 
     s = sub.add_parser("dashboard", help="export (and optionally serve) the dashboard")
     s.add_argument("--out")

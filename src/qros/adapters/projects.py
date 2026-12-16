@@ -19,37 +19,17 @@ import glob
 import json
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterator
+from typing import Any, Iterator
 
 import numpy as np
 import pandas as pd
 
-from qros.adapters.manifest import SCHEMA_ID, ingest_manifest
+from qros.adapters.base import ProjectAdapter, Record
+from qros.adapters.generic import GENERIC_ADAPTERS
+from qros.adapters.manifest import SCHEMA_ID
 from qros.util.hashing import sha256_file, sha256_json
 
-if TYPE_CHECKING:  # pragma: no cover
-    from qros.registry.core import Registry
-
-Record = tuple[dict[str, Any], Path, dict[str, pd.DataFrame]]
-
-
-class ProjectAdapter:
-    name = "project"
-
-    def discover(self, root: str | Path, **options: Any) -> Iterator[Record]:  # pragma: no cover - interface
-        raise NotImplementedError
-
-    def ingest(self, reg: "Registry", root: str | Path, *, limit: int | None = None,
-               select: Callable[[dict[str, Any]], bool] | None = None, validate: bool = True,
-               **options: Any) -> list[str]:
-        ids = []
-        for manifest, base, frames in self.discover(root, **options):
-            if select is not None and not select(manifest):
-                continue
-            if limit is not None and len(ids) >= limit:
-                break
-            ids.append(ingest_manifest(reg, manifest, base_dir=base, frames=frames, validate=validate).id)
-        return ids
+__all__ = ["ADAPTERS", "ProjectAdapter", "Record", "get_adapter"]
 
 
 # ----------------------------------------------------------------------------- rl-trading-lab
@@ -101,13 +81,39 @@ class RLTradingLabAdapter(ProjectAdapter):
                     "metrics": {k: v for k, v in ev.items() if k.startswith("test_") and isinstance(v, (int, float))},
                 },
             }
+            frames: dict[str, pd.DataFrame] = {}
+            pooled = pooled_ledger(run_dir / "ledger_test.csv", ev, spec)
+            if pooled is not None:
+                frame, n = pooled
+                frames["ledger"] = frame
+                manifest["results"]["returns"] = {"frame": "ledger", "date_column": "date",
+                                                  "columns": {"net": "ret", "cost": "cost", "turnover": "turnover"},
+                                                  "periods_per_year": 252}
+                manifest["experiment"]["notes"] = (
+                    f"Returns: the equal-weight combination of the {n} per-instrument books in ledger_test.csv (each "
+                    "day's mean across instruments, as in the project's test_ew_* statistics); the project's "
+                    "test_sharpe is the mean of the per-instrument Sharpe ratios.")
             if holdout:
                 manifest["holdout"] = {"name": f"{self.name} holdout", "start": self.holdout_start, "end": "2099-12-31",
                                        "opened": True, "purpose": f"holdout run {run_dir.name}",
                                        "max_touches": max(1, len(holdout_runs)),
                                        "description": "The project's holdout (2019 on); its own ledger is "
                                                       "runs/holdout_ledger.jsonl."}
-            yield manifest, run_dir, {}
+            yield manifest, run_dir, frames
+
+
+def pooled_ledger(path: Path, ev: dict[str, Any], spec: dict[str, Any]) -> tuple[pd.DataFrame, int] | None:
+    """A run evaluated on several instruments writes one book per instrument into its ledger (an ``asset``
+    column, the same dates repeated). The project scores each book and also their equal-weight
+    combination (``test_ew_*``, written only for such runs); qros takes the combination as the run's
+    return series: per date, the mean of ``ret``, ``cost`` and ``turnover`` across the books."""
+    if "test_ew_sharpe" not in ev and len(spec.get("eval_assets") or []) < 2:
+        return None
+    led = pd.read_csv(path)
+    if "asset" not in led.columns or led["asset"].nunique() < 2:
+        return None
+    frame = led.groupby("date", sort=True)[["ret", "cost", "turnover"]].mean().reset_index()
+    return frame, int(led["asset"].nunique())
 
 
 # ----------------------------------------------------------------------------- statarb
@@ -283,6 +289,7 @@ ADAPTERS: dict[str, type[ProjectAdapter]] = {
     StatarbAdapter.name: StatarbAdapter,
     SportsQuantAdapter.name: SportsQuantAdapter,
     HftSimAdapter.name: HftSimAdapter,
+    **GENERIC_ADAPTERS,
 }
 
 

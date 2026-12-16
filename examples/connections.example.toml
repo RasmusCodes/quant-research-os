@@ -1,0 +1,114 @@
+# A hub: several research repositories feeding one qros registry, read-only.
+#
+#   qros sync connections.toml --dry-run      every record checked, nothing written
+#   qros sync connections.toml --dashboard    sync, re-validate, rebuild the dashboard
+#   qros sync connections.toml --status
+#
+# Paths are relative to this file. See docs/INTEGRATION.md, "Connections and sync".
+
+title = "Research registry"
+registry = "registry"
+dashboard = "dashboard"
+
+# A research-terminal SDK log (results/rts_experiments.json).
+[[connection]]
+name = "forecast-lab"
+adapter = "rts-sdk"
+root = "../forecast-lab"
+[connection.options]
+key_sub = [['[-+]?\d+\.\d+%?', '#']]          # names quote their result: mask the numbers
+metrics_prefer = { p_value = ["p_unadjusted", "p_value"] }
+hypothesis_pattern = '^(Q\d+)'                # "Q1 persistence" -> Q1
+hypothesis_sub = [['^Q', 'H']]                # the pre-registration calls it H1
+data = [{ dataset = "daily index returns", licensed = false }]
+
+# Return series in wide CSV files, one experiment per column, re-scored by qros.
+[[connection]]
+name = "portfolio-lab"
+adapter = "returns-table"
+root = "../portfolio-lab"
+[connection.options]
+files = ["results/E*/returns_*.csv"]
+file_pattern = 'results/(?P<exp>E\d+)/returns_(?P<variant>[a-z_]+)\.csv$'
+name = "{exp} {variant}: {series}"
+key = "{exp}/{variant}::{series}"
+family = "{project}/{exp}-{variant}"
+period_end = "month"
+periods_per_year = 12
+overrides = [{ match = { exp = '^E1$' }, set = { hypothesis = "H1" } }]
+
+# Development and validation files per configuration, joined into one series with both windows.
+[[connection]]
+name = "pairs-lab-validation"
+project = "pairs-lab"
+adapter = "returns-table"
+root = "../pairs-lab"
+[connection.options]
+files = ["results/daily/*.parquet"]
+file_pattern = 'daily/(?P<split>dev|val)__(?P<spec>.+?)__(?P<rule>[a-z]+)\.parquet$'
+combine = ["split"]
+combine_windows = { dev = "train", val = "test" }
+layout = "single"
+columns = { net = "ret" }
+series = "{spec}|{rule}"
+key = "{spec}|{rule}"
+family = "{project}/validation"
+periods_per_year = 252
+data = [{ dataset = "vendor daily stock file", licensed = true }]
+
+# Run manifests the repository writes itself, with a holdout and the source's own ledger of looks.
+[[connection]]
+name = "pairs-lab"
+adapter = "manifests"
+root = "../pairs-lab"
+[connection.options]
+files = ["exports/*_qros-run.json"]
+family = "{project}/test"
+family_trials = { "pairs-lab/test" = { external = 37, note = "42 configurations scored on validation; 5 frozen for the test" } }
+# data_hash_mismatch = "declared"   # an input changed after these runs: record them at the version they declare
+[connection.options.holdout]
+name = "pairs-lab test 2013-2024"
+start = "2013-01-01"
+end = "2024-12-31"
+max_touches = 1
+ledger = { path = "results/holdout_ledger.json", at = "run_at", purpose = "test run {run_at}", skip_latest = true }
+
+# Reported statistics, one experiment per row.
+[[connection]]
+name = "rates-lab"
+adapter = "metrics-table"
+root = "../rates-lab"
+[connection.options]
+files = ["research/strategies.csv"]
+include = { test = ['^full sample$', '^out-of-sample'] }
+name = "{strategy} ({signal}) | {test}"
+key = "{strategy}|{signal}|{test}"
+metrics = { sharpe = "sharpe", t_nw = "t_nw", n = "n_obs" }
+periods_per_year = 252
+overrides = [
+  { match = { test = '^full' }, set = { family = "{project}/full-sample" } },
+  { match = { test = '^out-of-sample' }, set = { family = "{project}/oos", periods = { test = ["{start}", "{end}"] } } },
+]
+
+# A table whose first column has no header.
+[[connection]]
+name = "hedging-lab"
+adapter = "metrics-table"
+root = "../hedging-lab"
+[connection.options]
+files = ["outputs/tables/hedges_*.csv"]
+file_pattern = 'hedges_(?P<case>[a-z]+)\.csv$'
+columns_rename = { "Unnamed: 0" = "method" }
+include = { "DM t" = '.' }                    # rows without a test statistic are baselines
+name = "{case}: {method}"
+key = "{case}::{method}"
+metrics = { "DM t" = "t_stat" }
+family = "{project}/{case}"
+notes = "Diebold-Mariano t of the hedge's loss against the static hedge."
+
+# Repositories with a dedicated adapter.
+[[connection]]
+name = "rl-trading-lab"
+adapter = "rl-trading-lab"
+root = "../rl-trading-lab"
+enabled = false                               # kept in the file, skipped by sync

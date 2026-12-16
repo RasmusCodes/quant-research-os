@@ -187,6 +187,8 @@ def export_site(reg: "Registry", out: str | Path, *, title: str | None = None, i
     holdouts = []
     for ho in reg.list_holdouts():
         holdouts.append({**ho.to_dict(), "accesses": reg.holdout_accesses(ho.id)})
+    from qros.sync import sync_status
+    sync = sync_status(reg)    # connected repositories (empty unless the registry is fed by `qros sync`)
     chain = reg.verify(deep=False)["audit_chain"]
     events = reg.events()
     index = {
@@ -203,6 +205,7 @@ def export_site(reg: "Registry", out: str | Path, *, title: str | None = None, i
         "transforms": reg.list_transforms(),
         "lineage": reg.list_lineage_edges(),
         "holdouts": holdouts,
+        "sync": _clean(sync),
         "warnings": _clean(all_warnings),
         "rules": {k: {"severity": v[0], "title": v[1], "why": v[2]} for k, v in RULES.items()},
         "audit": {"ok": chain["ok"], "events": chain["events"], "head": chain["head"],

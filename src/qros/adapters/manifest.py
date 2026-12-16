@@ -24,6 +24,7 @@ the other repository is imported.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shlex
 import subprocess
@@ -91,10 +92,26 @@ def validate_manifest(m: dict[str, Any]) -> list[str]:
     return errors
 
 
+def line_ending_variant(path: Path, declared: str, max_bytes: int = 64_000_000) -> str | None:
+    """Which line-ending conversion of the file has the declared hash ("CRLF" or "LF"), if one does: a
+    text file hashed on a checkout with other line endings (git's core.autocrlf) than it has now."""
+    if path.stat().st_size > max_bytes:
+        return None
+    raw = path.read_bytes()
+    lf = raw.replace(b"\r\n", b"\n")
+    for label, variant in (("LF", lf), ("CRLF", lf.replace(b"\n", b"\r\n"))):
+        if variant != raw and hashlib.sha256(variant).hexdigest() == declared.lower():
+            return label
+    return None
+
+
 def _check_hash(path: Path, declared: str | None, what: str) -> str:
     actual = sha256_file(path)
     if declared and declared.lower() != actual:
-        raise ManifestError(f"{what}: declared sha256 {declared[:12]} does not match the file ({actual[:12]})")
+        variant = line_ending_variant(path, declared)
+        hint = (f"; the file differs only in line endings (it has the declared hash with {variant} line endings, "
+                "e.g. a checkout with another core.autocrlf)") if variant else ""
+        raise ManifestError(f"{what}: declared sha256 {declared[:12]} does not match the file ({actual[:12]}){hint}")
     return actual
 
 
@@ -196,6 +213,17 @@ def ingest_manifest(reg: "Registry", manifest: dict[str, Any] | str | Path, *, b
                              f"was pre-registered on {claimed}. qros cannot verify that date.", hypothesis=hyp_id)
             if hyp.get("register", True):
                 reg.register_hypothesis(hyp_id)
+    if isinstance(hyp, dict) and hyp_id and hyp.get("registered_at_claimed"):
+        # The source's dated record (e.g. the commit that added its pre-registration document). Kept as a
+        # claim: the pre-registration check reports "claimed", never "verified", for it.
+        try:
+            reg.record_preregistration_claim(hyp_id, hyp["registered_at_claimed"],
+                                             hyp.get("evidence") or {"source": project})
+        except ValueError as exc:
+            raise ManifestError(f"experiment.hypothesis.registered_at_claimed: {exc}") from None
+        except Exception as exc:  # a different date than an earlier import claimed: note it, keep the first
+            reg.add_note(f"Conflicting pre-registration claim from {project or 'an external project'}: {exc}",
+                         hypothesis=hyp_id)
 
     # holdout ------------------------------------------------------------------------------------
     holdout_id, open_holdout, purpose = None, False, None
@@ -208,6 +236,13 @@ def ingest_manifest(reg: "Registry", manifest: dict[str, Any] | str | Path, *, b
                                          max_touches=int(ho.get("max_touches", 1))).id
         open_holdout = bool(ho.get("opened", False))
         purpose = ho.get("purpose")
+        record_prior_touches(reg, holdout_id, ho.get("prior_touches"), project)
+
+    # trials the source tried without keeping them (count only) -----------------------------------
+    declared = exp_spec.get("family_trials")
+    if isinstance(declared, dict) and exp_spec.get("family") and int(declared.get("external", 0)) > 0:
+        reg.ensure_external_trials(exp_spec["family"], int(declared["external"]),
+                                   str(declared.get("note") or f"declared by {project or 'the source'}"))
 
     # experiment ---------------------------------------------------------------------------------
     code = dict(m.get("code") or {})
@@ -245,10 +280,26 @@ def ingest_manifest(reg: "Registry", manifest: dict[str, Any] | str | Path, *, b
             return reg.complete_experiment(exp.id, result, metrics=metrics or None, validate=validate)
         digest = (results.get("digest") or {}).get("value")
         from qros.evaluate import finalize_metrics_only
-        return finalize_metrics_only(reg, exp.id, metrics, digest=sha256_text(digest) if digest else None)
+        return finalize_metrics_only(reg, exp.id, metrics, digest=sha256_text(digest) if digest else None,
+                                     validate=validate)
     except Exception as exc:
         reg.fail_experiment(exp.id, f"{type(exc).__name__}: {exc}")
+        exc.experiment_id = exp.id  # type: ignore[attr-defined]  (lets a caller find the failed record)
         raise
+
+
+def record_prior_touches(reg: "Registry", holdout_id: str, priors: Any, project: str | None) -> int:
+    """Looks at a holdout that a source recorded in its own ledger, entered once each (by label) at the
+    time the source gives, ahead of any look by an ingested run. Returns how many were new."""
+    known = {a["purpose"] for a in reg.holdout_accesses(holdout_id)}
+    added = 0
+    for prior in priors or []:
+        label = f"declared by {project or 'the source'}: {prior.get('purpose') or 'earlier look'}"
+        if label not in known:
+            reg.touch_holdout(holdout_id, None, label, declared_at=prior.get("at"))
+            known.add(label)
+            added += 1
+    return added
 
 
 def _json_path(obj: Any, path: str) -> Any:
