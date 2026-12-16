@@ -9,6 +9,7 @@ traceable to a locked question, exact data, exact code and the full list of thin
   strategies -> RunContext (data by version, sealed holdout, PIT audit) |
   notebooks  -> track() ------------------------------+                 |
   other repos -> run manifest (JSON) -> ingest -------+                 |
+  connections file -> qros sync -> adapters ----------+                 |
                                                       v                 |
                          finalize: metrics per window, artifacts, result hash
                                                       v
@@ -32,7 +33,8 @@ traceable to a locked question, exact data, exact code and the full list of thin
 | `qros.evaluate` | Freezing a finished experiment and (re)computing its validation report |
 | `qros.runner` | Managed runs and reproduction |
 | `qros.tracking` | The `track()` context manager for code that runs outside qros |
-| `qros.adapters` | Run manifests (any language) and adapters for existing project layouts |
+| `qros.adapters` | Run manifests (any language), adapters for existing project layouts, the generic (configurable) adapters, and the dated evidence a source keeps (git history of its pre-registration documents) |
+| `qros.sync` | Connections files, the sync ledger, superseding changed results, and re-validating the families a sync touched |
 | `qros.compare` | Side-by-side comparison with paired bootstrap tests |
 | `qros.dashboard` | Registry export and the static web app |
 | `qros.examples` | Synthetic market, demo strategies, the scripted demo, the browser-reproducible toy |
@@ -47,7 +49,7 @@ A registry is a folder (`.qros/` by convention) holding `registry.db` and `objec
 | `sources`, `datasets` | data vendor / logical dataset (with flags: point-in-time columns, survivorship-free, adjusted, licensed) | no (insert-only) |
 | `dataset_versions` | immutable content-addressed snapshot | **trigger-enforced immutable** |
 | `transforms`, `lineage` | recorded transformation / input-to-output edge | lineage immutable |
-| `hypotheses` | research question (status and registration time) | status only |
+| `hypotheses` | research question (status, registration time, and a pre-registration date claimed by a source with its evidence) | status; the claim is set once |
 | `hypothesis_versions` | wording, prediction, success criteria, reason for change | **append-only** |
 | `families` | trial family (with honestly declared external trials) | external count only |
 | `experiments` | one evaluated configuration | **frozen once finished** (inputs, windows, hashes) |
@@ -59,6 +61,8 @@ A registry is a folder (`.qros/` by convention) holding `registry.db` and `objec
 | `warnings` | finding of a hygiene rule on a scope | updated in place, never deleted |
 | `reproductions` | re-run and its outcome | append-only |
 | `events` | audit-log entry (hash chain) | **append-only** |
+| `sync_sources` | record in a connected repository: its content hash, the experiment it became, its status | updated by each sync |
+| `sync_runs` | sync of one connection: counts and error | append-only |
 
 ## Experiment lifecycle
 
@@ -121,6 +125,9 @@ digits and a JSON schema line), so a registry works with numpy and pandas alone.
   re-validation.
 - **New hygiene rules**: add an entry to `hygiene.rules.RULES` and a check in `experiment_findings`,
   `family_findings` or `hypothesis_findings`; mark integrity failures in `validation.report.INTEGRITY_CODES`.
-- **New adapters**: subclass `adapters.projects.ProjectAdapter` and yield run manifests.
+- **New adapters**: first try describing the repository's layout to a generic adapter in a connections
+  file ([INTEGRATION.md](INTEGRATION.md#5-connections-and-sync-many-repositories-one-registry)); otherwise
+  subclass `adapters.base.ProjectAdapter`, yield run manifests and register the class in
+  `adapters.projects.ADAPTERS`.
 - **Another database**: the SQL is standard apart from SQLite triggers and `PRAGMA`s; the `Registry`
   class is the only code that touches the connection.
