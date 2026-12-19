@@ -10,7 +10,7 @@ from typing import Any, Iterator
 
 from qros.util.hashing import canonical_json, sha256_text
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 GENESIS_HASH = "0" * 64
 
 # Upgrades from version N-1 to N, applied in order to registries created by an older qros. A new
@@ -49,6 +49,15 @@ MIGRATIONS: dict[int, list[str]] = {
             missing     INTEGER NOT NULL DEFAULT 0,
             failed      INTEGER NOT NULL DEFAULT 0,
             error       TEXT)""",
+    ],
+    # Indexes for per-experiment lookups (an experiment's validations, notes and events), which read the
+    # whole table without them: exporting a 4,000-experiment registry spent most of its time there.
+    3: [
+        "CREATE INDEX IF NOT EXISTS ix_notes_experiment ON notes(experiment_id)",
+        "CREATE INDEX IF NOT EXISTS ix_notes_hypothesis ON notes(hypothesis_id)",
+        "CREATE INDEX IF NOT EXISTS ix_validations_experiment ON validations(experiment_id)",
+        "CREATE INDEX IF NOT EXISTS ix_reproductions_experiment ON reproductions(experiment_id)",
+        "CREATE INDEX IF NOT EXISTS ix_events_entity ON events(entity_id)",
     ],
 }
 

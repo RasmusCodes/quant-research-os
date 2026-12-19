@@ -27,24 +27,42 @@ and the adapter's options (see ``qros.adapters.generic``)::
 Families that gained or lost members are re-validated at the end, so every member's multiple-testing
 adjustment reflects the family as it stands. Each pass is written to the ``sync_runs`` table and the
 audit log.
+
+A connection whose input files are unchanged is not read again. Adapters list those files without
+opening them (:meth:`~qros.adapters.base.ProjectAdapter.inputs`); after a pass with no failures, their
+sizes and modification times are stored with the connection's options and a fingerprint of this qros
+version. The next sync compares only those, so a repository that wrote nothing new costs a directory
+listing instead of a full read. A file changed within a few seconds of a pass is not trusted to its
+timestamp (it could change again within the same tick), and ``full`` re-reads everything.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import functools
+import hashlib
 import json
+import os
+import platform
 import time
+from importlib import metadata
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
+import numpy as np
 import pandas as pd
 
 from qros.adapters.manifest import ingest_manifest, read_returns, record_prior_touches, validate_manifest
 from qros.adapters.projects import get_adapter
 from qros.registry import db
-from qros.util.hashing import fingerprint_frame, sha256_file, sha256_json
+from qros.util.hashing import canonical_json, fingerprint_frame, sha256_file, sha256_json
 
 CONTENT_HASH_VERSION = 1
+INPUTS_VERSION = 1
+# A file modified this recently may be modified again without its timestamp changing (file times have
+# a coarse tick on some systems): its connection is read in full and its signature not stored.
+RACY_SECONDS = 3.0
+_INPUTS_KEY = "sync.inputs/"
 _VOLATILE = ("started_at", "finished_at", "environment", "artifacts", "code")
 # The name is descriptive (some sources quote results in it); the key is the record's identity.
 _VOLATILE_EXPERIMENT = ("name", "notes", "tags", "hypothesis", "key")
@@ -163,6 +181,77 @@ def content_hash(manifest: dict[str, Any], frames: dict[str, pd.DataFrame] | Non
     return sha256_json({"v": CONTENT_HASH_VERSION, "manifest": m})
 
 
+# ----------------------------------------------------------------------------- unchanged inputs
+
+
+@functools.lru_cache(maxsize=1)
+def code_fingerprint() -> str:
+    """This qros's adapters, content hash and sync code, and the library versions that parse the files:
+    a stored input signature is only trusted by the same code."""
+    from qros import adapters
+    from qros._version import __version__
+    from qros.util import hashing
+
+    h = hashlib.sha256()
+    files = sorted(Path(adapters.__file__).parent.glob("*.py")) + [Path(__file__), Path(hashing.__file__)]
+    for f in files:
+        h.update(f.name.encode() + b"\0" + f.read_bytes() + b"\0")
+    versions = {"qros": __version__, "python": platform.python_version(), "numpy": np.__version__,
+                "pandas": pd.__version__}
+    for dist in ("pyarrow",):
+        try:
+            versions[dist] = metadata.version(dist)
+        except metadata.PackageNotFoundError:
+            versions[dist] = None
+    h.update(canonical_json(versions).encode())
+    return h.hexdigest()
+
+
+def input_signature(conn: Connection, files: Iterable[Path | str], now: float | None = None) -> dict[str, Any]:
+    """Size and modification time of each input file (``os.stat``, nothing is opened), with the
+    connection's settings and :func:`code_fingerprint`. ``stable`` is False when a file changed less than
+    :data:`RACY_SECONDS` ago (or carries a time in the future)."""
+    cutoff = int(((time.time() if now is None else now) - RACY_SECONDS) * 1e9)
+    root = os.path.abspath(conn.root)
+    paths = sorted({os.path.abspath(os.path.join(root, f)) for f in files})
+    rows, stable = [], True
+    for p in paths:
+        try:
+            st = os.stat(p)
+            size, mtime = int(st.st_size), int(st.st_mtime_ns)
+            stable = stable and mtime < cutoff
+        except OSError:
+            size = mtime = None
+        rows.append([os.path.relpath(p, root).replace(os.sep, "/"), size, mtime])
+    settings = json.loads(json.dumps(conn.options, default=str))
+    digest = sha256_json({"v": INPUTS_VERSION, "code": code_fingerprint(), "adapter": conn.adapter,
+                          "project": conn.project, "root": root.replace(os.sep, "/"), "options": settings,
+                          "files": rows})
+    return {"signature": digest, "files": len(rows), "stable": stable}
+
+
+def stored_inputs(reg: Any, connection: str) -> dict[str, Any] | None:
+    raw = db.get_meta(reg.conn, _INPUTS_KEY + connection)
+    return json.loads(raw) if raw else None
+
+
+def _store_inputs(reg: Any, connection: str, value: dict[str, Any] | None) -> None:
+    with db.transaction(reg.conn):
+        if value is None:
+            reg.conn.execute("DELETE FROM meta WHERE key = ?", (_INPUTS_KEY + connection,))
+        else:
+            db.set_meta(reg.conn, _INPUTS_KEY + connection, canonical_json(value))
+
+
+def _connection_inputs(adapter: Any, conn: Connection) -> dict[str, Any] | None:
+    """The connection's input signature, or None when its adapter cannot list its inputs."""
+    try:
+        files = adapter.inputs(conn.root, project=conn.project, **conn.options)
+    except Exception:  # the full read reports whatever is wrong
+        return None
+    return None if files is None else input_signature(conn, files)
+
+
 # ----------------------------------------------------------------------------- results
 
 
@@ -182,6 +271,7 @@ class ConnectionResult:
     failures: list[tuple[str, str]] = dataclasses.field(default_factory=list)
     families: set[str] = dataclasses.field(default_factory=set)
     seconds: float = 0.0
+    inputs_unchanged: bool = False   # not re-read: its input files are as they were at the last clean pass
 
     def to_dict(self) -> dict[str, Any]:
         out = dataclasses.asdict(self)
@@ -261,21 +351,52 @@ def dry_run_problems(manifest: dict[str, Any], base: Any, frames: dict[str, Any]
     return problems
 
 
+def _not_reread(reg: Any, conn: Connection, res: ConnectionResult, existing: dict[str, dict[str, Any]],
+                stored: dict[str, Any], *, dry_run: bool) -> ConnectionResult:
+    """Report a connection whose inputs are unchanged: its records stand as the last pass left them."""
+    res.inputs_unchanged = True
+    res.unchanged = res.discovered = sum(1 for r in existing.values() if r["status"] == "current")
+    res.missing = sum(1 for r in existing.values() if r["status"] == "missing")
+    res.warnings.extend(stored.get("warnings") or [])
+    if not dry_run:
+        with db.transaction(reg.conn):
+            reg.conn.execute("UPDATE sync_sources SET last_seen = ? WHERE connection = ? AND status = 'current'",
+                             (reg.now(), conn.name))
+    return res
+
+
 def sync_connection(reg: Any, conn: Connection, *, dry_run: bool = False, retry_failed: bool = False,
-                    log: Callable[[str], None] | None = None) -> ConnectionResult:
-    """Bring one connection's records into the registry (no re-validation; see :func:`run_sync`)."""
+                    full: bool = False, log: Callable[[str], None] | None = None) -> ConnectionResult:
+    """Bring one connection's records into the registry (no re-validation; see :func:`run_sync`).
+
+    Unless ``full`` (or ``retry_failed``), a connection whose input files are unchanged since its last
+    pass without failures is not read again (see the module notes)."""
     t0 = time.perf_counter()
     res = ConnectionResult(conn.name, conn.adapter, conn.project)
     started = reg.now()
+    inputs = None
     try:
         adapter = get_adapter(conn.adapter)
         if not conn.root.is_dir():
             raise FileNotFoundError(f"root folder {conn.root} not found")
+        inputs = _connection_inputs(adapter, conn)
+        stored = stored_inputs(reg, conn.name) if inputs and not (full or retry_failed) else None
+        if stored and stored.get("signature") == inputs["signature"]:
+            existing = _rows(reg, conn.name)
+            if not any(r["status"] == "failed" for r in existing.values()):
+                _not_reread(reg, conn, res, existing, stored, dry_run=dry_run)
+                res.seconds = time.perf_counter() - t0
+                if not dry_run:
+                    _log_run(reg, conn, res, started)
+                if log:
+                    log(_line(res))
+                return res
         records = list(adapter.discover(conn.root, project=conn.project, **conn.options))
     except Exception as exc:
         res.error = f"{type(exc).__name__}: {exc}"
         res.seconds = time.perf_counter() - t0
         if not dry_run:
+            _store_inputs(reg, conn.name, None)
             _log_run(reg, conn, res, started)
         if log:
             log(_line(res))
@@ -393,6 +514,12 @@ def sync_connection(reg: Any, conn: Connection, *, dry_run: bool = False, retry_
             except Exception:
                 continue
             record_prior_touches(reg, hoid, priors, conn.project)
+        # Remember the inputs this pass read (taken before reading, so a file written meanwhile shows as
+        # a change next time) - only after a clean pass, and only when no file is too fresh to trust.
+        clean = inputs is not None and inputs["stable"] and res.failed == 0
+        _store_inputs(reg, conn.name, {"signature": inputs["signature"], "files": inputs["files"],
+                                       "records": res.discovered, "warnings": res.warnings,
+                                       "recorded_at": reg.now()} if clean else None)
     res.seconds = time.perf_counter() - t0
     if not dry_run:
         _log_run(reg, conn, res, started)
@@ -409,18 +536,22 @@ def _log_run(reg: Any, conn: Connection, res: ConnectionResult, started: str) ->
             " changed, unchanged, missing, failed, error) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (conn.name, conn.project, conn.adapter, str(conn.root), started, now, res.discovered, res.added,
              res.changed, res.unchanged, res.missing, res.failed, res.error))
-        reg._event("sync.connection", "connection", conn.name, {
-            "adapter": conn.adapter, "project": conn.project, "discovered": res.discovered, "added": res.added,
-            "changed": res.changed, "unchanged": res.unchanged, "missing": res.missing, "failed": res.failed,
-            "error": res.error}, at=now)
+        payload = {"adapter": conn.adapter, "project": conn.project, "discovered": res.discovered,
+                   "added": res.added, "changed": res.changed, "unchanged": res.unchanged, "missing": res.missing,
+                   "failed": res.failed, "error": res.error}
+        if res.inputs_unchanged:
+            payload["inputs_unchanged"] = True
+        reg._event("sync.connection", "connection", conn.name, payload, at=now)
 
 
 def run_sync(reg: Any, connections: list[Connection], *, dry_run: bool = False, retry_failed: bool = False,
-             validate: bool = True, log: Callable[[str], None] | None = None) -> SyncResult:
-    """Sync every connection, then re-validate the families whose membership changed."""
+             full: bool = False, validate: bool = True, log: Callable[[str], None] | None = None) -> SyncResult:
+    """Sync every connection, then re-validate the families whose membership changed. ``full`` re-reads
+    connections whose input files are unchanged."""
     from qros.evaluate import revalidate_family
     t0 = time.perf_counter()
-    results = [sync_connection(reg, c, dry_run=dry_run, retry_failed=retry_failed, log=log) for c in connections]
+    results = [sync_connection(reg, c, dry_run=dry_run, retry_failed=retry_failed, full=full, log=log)
+               for c in connections]
     out = SyncResult(results, dry_run=dry_run)
     if validate and not dry_run:
         families = sorted({f for r in results for f in r.families})
@@ -437,6 +568,9 @@ def run_sync(reg: Any, connections: list[Connection], *, dry_run: bool = False, 
 def _line(res: ConnectionResult) -> str:
     if res.error:
         return f"{res.connection}: ERROR {res.error}"
+    if res.inputs_unchanged:
+        return (f"{res.connection}: input files unchanged, not re-read; {res.unchanged} unchanged, "
+                f"{res.missing} missing ({res.seconds:.1f} s)")
     return (f"{res.connection}: {res.discovered} found, {res.added} new, {res.changed} changed, "
             f"{res.unchanged} unchanged, {res.missing} missing, {res.failed} failed ({res.seconds:.1f} s)")
 

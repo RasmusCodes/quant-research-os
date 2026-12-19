@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import glob as _glob
+import os
 import re
 import subprocess
 from datetime import datetime, timezone
@@ -31,8 +32,14 @@ def _git(repo: str, *args: str, timeout: float = 60.0) -> str | None:
 
 @functools.lru_cache(maxsize=None)
 def git_toplevel(path: str) -> str | None:
-    out = _git(path, "rev-parse", "--show-toplevel")
-    return out.strip() if out and out.strip() else None
+    """The work tree holding ``path``: the nearest folder upwards with a ``.git`` entry (a folder, or a
+    file in worktrees and submodules), as ``git rev-parse --show-toplevel`` finds it, without starting
+    git. When that folder is not a usable repository, the git commands run on it fail and report nothing."""
+    p = Path(os.path.abspath(path))
+    for folder in (p, *p.parents):
+        if os.path.exists(os.path.join(folder, ".git")):
+            return str(folder)
+    return None
 
 
 def _relative(repo: str, path: Path) -> str:

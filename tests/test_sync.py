@@ -1,4 +1,5 @@
-"""Connected repositories: generic adapters, claimed pre-registration, the sync ledger, the v1 -> v2 upgrade."""
+"""Connected repositories: generic adapters, claimed pre-registration, the sync ledger, upgrading a v1
+registry, skipping connections whose input files are unchanged."""
 
 import hashlib
 import json
@@ -6,6 +7,7 @@ import os
 import shutil
 import sqlite3
 import subprocess
+import time
 from pathlib import Path
 
 import numpy as np
@@ -13,13 +15,14 @@ import pandas as pd
 import pytest
 
 from qros.adapters import ingest_manifest
-from qros.adapters.evidence import hypothesis_claim
-from qros.adapters.generic import parse_window
+from qros.adapters.evidence import git_toplevel, hypothesis_claim
+from qros.adapters.generic import MetricsTableAdapter, parse_window
 from qros.adapters.projects import get_adapter
 from qros.cli.main import main
 from qros.hygiene.rules import preregistration_status
+from qros.registry import db
 from qros.registry.core import Registry
-from qros.sync import Connection, content_hash, load_config, run_sync, sync_status
+from qros.sync import Connection, content_hash, load_config, run_sync, stored_inputs, sync_status
 from qros.validation.report import VERDICTS
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -72,7 +75,13 @@ def test_v1_registry_upgrades_in_place(tmp_path):
         tables = {r[0] for r in reg.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         assert {"claimed_registered_at", "claim_json"} <= cols
         assert {"sync_sources", "sync_runs"} <= tables
-        assert reg.conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert reg.conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION == 3
+        # An upgraded registry has the same tables, indexes and triggers as a new one.
+        objects = "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY 1, 2"
+        with Registry.init(tmp_path / "new") as fresh:
+            assert reg.conn.execute(objects).fetchall() == fresh.conn.execute(objects).fetchall()
+        plan = reg.conn.execute("EXPLAIN QUERY PLAN SELECT * FROM events WHERE entity_id = ? ORDER BY seq", ("x",))
+        assert any("ix_events_entity" in row[-1] for row in plan)
         hid = reg.add_hypothesis("t", "a statement long enough").id
         reg.record_preregistration_claim(hid, "2025-01-01T00:00:00Z", {"source": "test"})
     with Registry.open(folder) as reg:  # opening again changes nothing
@@ -410,3 +419,112 @@ def test_dry_run_on_a_new_hub_checks_records_without_writing(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "dry run against an empty one" in out and "would fail" in out and "sdk: 1 found, 1 new" in out
     assert not (cfg.parent / "registry").exists()
+
+
+def age(root, seconds=60):
+    """Date every file under ``root`` back: sync trusts a file's timestamp once it is a few seconds old."""
+    past = time.time() - seconds
+    for p in Path(root).rglob("*"):
+        if p.is_file():
+            os.utime(p, (past, past))
+
+
+def test_unchanged_inputs_are_not_read_again(reg, tmp_path, monkeypatch):
+    repo = tmp_path / "m"
+    (repo / "out").mkdir(parents=True)
+    summary = pd.DataFrame({"strategy": ["a", "b"], "sharpe": [0.5, 1.2], "n_obs": [500, 500], "t_stat": [1.1, 2.9]})
+    summary.to_csv(repo / "out" / "summary.csv", index=False)
+    conn = connection("m", "metrics-table", repo, files="out/*.csv", name="{strategy}", family="m/summary")
+    assert run_sync(reg, [conn]).connections[0].added == 2
+    assert stored_inputs(reg, "m") is None          # written moments ago: its timestamp is not trusted yet
+    age(repo)
+    assert run_sync(reg, [conn]).connections[0].unchanged == 2
+    assert stored_inputs(reg, "m")["files"] == 1
+
+    reads = []
+    discover = MetricsTableAdapter.discover
+
+    def counted(self, *args, **kwargs):
+        reads.append(1)
+        yield from discover(self, *args, **kwargs)
+
+    monkeypatch.setattr(MetricsTableAdapter, "discover", counted)
+    same = run_sync(reg, [conn]).connections[0]
+    assert same.inputs_unchanged and (same.discovered, same.unchanged, same.failed) == (2, 2, 0) and not reads
+    assert run_sync(reg, [conn], dry_run=True).connections[0].inputs_unchanged and not reads
+    assert not run_sync(reg, [conn], full=True).connections[0].inputs_unchanged and len(reads) == 1
+
+    # the same bytes written again: read again, nothing has changed
+    (repo / "out" / "summary.csv").write_bytes((repo / "out" / "summary.csv").read_bytes())
+    age(repo, 30)
+    again = run_sync(reg, [conn]).connections[0]
+    assert (again.inputs_unchanged, again.unchanged, len(reads)) == (False, 2, 2)
+
+    # a new file matching the glob, and new connection options, are changes too
+    summary.assign(strategy=["c", "d"]).to_csv(repo / "out" / "more.csv", index=False)
+    age(repo, 20)
+    assert run_sync(reg, [conn]).connections[0].added == 2 and len(reads) == 3
+    tagged = connection("m", "metrics-table", repo, files="out/*.csv", name="{strategy}", family="m/summary",
+                        tags=["grid"])
+    assert run_sync(reg, [tagged]).connections[0].unchanged == 4 and len(reads) == 4
+    assert run_sync(reg, [tagged]).connections[0].inputs_unchanged and len(reads) == 4
+
+
+def rl_run(root, name, dates, ret):
+    run = root / "runs" / "spy" / name
+    run.mkdir(parents=True, exist_ok=True)
+    (run / "config.json").write_text(json.dumps({
+        "spec": {"algo": "dqn", "universe": "spy", "fold": "wf1", "seed": 0},
+        "fold": {"dates": {"train": ["2010-01-04", "2014-12-31"], "test": ["2015-01-01", "2016-12-30"]}}}),
+        encoding="utf-8")
+    (run / "eval.json").write_text(json.dumps({"run_id": name, "env_version": 2, "test_sharpe": 0.3}), encoding="utf-8")
+    pd.DataFrame({"date": dates, "ret": ret, "cost": 0.0001, "turnover": 1.0}).to_csv(run / "ledger_test.csv",
+                                                                                     index=False)
+
+
+def test_a_failed_record_keeps_its_connection_read_in_full(reg, tmp_path):
+    root = tmp_path / "rl"
+    dates = pd.bdate_range("2015-01-01", periods=300).strftime("%Y-%m-%d").tolist()
+    ret = np.random.default_rng(5).normal(0.0003, 0.01, 300)
+    rl_run(root, "a", dates, ret)
+    rl_run(root, "b", dates + dates[:1], [*ret, 0.0])           # a repeated date: this record fails
+    conn = connection("rl", "rl-trading-lab", root)
+    age(root)
+    first = run_sync(reg, [conn]).connections[0]
+    assert (first.added, first.failed) == (1, 1)
+    assert stored_inputs(reg, "rl") is None
+    assert "still failing" in run_sync(reg, [conn]).connections[0].failures[0][1]
+
+    rl_run(root, "b", dates, ret[::-1])
+    age(root, 30)
+    fixed = run_sync(reg, [conn]).connections[0]
+    assert (fixed.added, fixed.failed) == (1, 0), fixed.failures
+    assert run_sync(reg, [conn]).connections[0].inputs_unchanged
+    rl_run(root, "c", dates, ret * 0.5)                          # a new run folder is a change
+    age(root, 20)
+    assert run_sync(reg, [conn]).connections[0].added == 1
+
+
+def test_cli_sync_full_reads_unchanged_connections_again(tmp_path, capsys):
+    repo = tmp_path / "p"
+    write_sdk(repo, [sdk_entry("a", 0.01, hyp="")])
+    age(repo)
+    cfg = tmp_path / "hub" / "connections.json"
+    cfg.parent.mkdir()
+    cfg.write_text(json.dumps({"registry": "registry",
+                               "connection": [{"name": "p", "adapter": "rts-sdk", "root": "../p"}]}), encoding="utf-8")
+    assert main(["sync", str(cfg)]) == 0
+    assert main(["sync", str(cfg)]) == 0
+    assert "p: input files unchanged, not re-read; 1 unchanged" in capsys.readouterr().out
+    assert main(["sync", str(cfg), "--full"]) == 0
+    assert "p: 1 found, 0 new, 0 changed, 1 unchanged" in capsys.readouterr().out
+
+
+@needs_git
+def test_git_toplevel_matches_git(tmp_path):
+    repo = tmp_path / "r"
+    (repo / "a" / "b").mkdir(parents=True)
+    git(repo, "init", "-q")
+    out = subprocess.run(["git", "-C", str(repo / "a" / "b"), "rev-parse", "--show-toplevel"], capture_output=True,
+                         text=True, check=True).stdout.strip()
+    assert Path(git_toplevel(str(repo / "a" / "b"))).resolve() == Path(out).resolve()

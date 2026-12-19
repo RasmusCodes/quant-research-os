@@ -4,14 +4,24 @@ The same app serves both uses: ``qros dashboard`` for a local registry and the p
 website (exported from the synthetic demo registry). Everything is static JSON; nothing is executed
 on a server. Equity curves are sampled weekly to keep the files small; every statistic shown is
 computed by qros from the full-resolution series.
+
+An incremental export (``qros sync --dashboard``, ``qros dashboard``) rewrites an experiment's file only
+when its content changed. Each file's key is a hash of its content apart from the equity series, plus
+what that series is computed from (the stored result object's hash and the periods per year); the keys
+are kept in :data:`EXPORT_STATE` in the output folder, together with a fingerprint of the code that
+draws the series. An unchanged experiment therefore costs a few registry reads, not reading and
+resampling its stored result. The index, the audit log and the app are always rewritten.
 """
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import math
-from importlib import resources
+import os
+import platform
+from importlib import metadata, resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -20,13 +30,15 @@ import pandas as pd
 
 from qros._version import __version__
 from qros.hygiene.rules import RULES
-from qros.util.hashing import normalize
+from qros.util.hashing import canonical_json, normalize, sha256_text
 from qros.validation.sensitivity import grid_matrix, rolling_sharpe, varying_keys
 
 if TYPE_CHECKING:  # pragma: no cover
     from qros.registry.core import Registry
 
 STATIC_FILES = ("index.html", "app.js", "app.css", "charts.js", "toy.js")
+EXPORT_STATE = ".qros-export.json"
+STATE_FORMAT = 1
 
 
 def _r(x: Any, nd: int = 4) -> Any:
@@ -38,18 +50,31 @@ def _r(x: Any, nd: int = 4) -> Any:
 
 
 def _clean(obj: Any, nd: int = 4) -> Any:
-    obj = normalize(obj)
+    # normalize() walks the whole tree, so it runs once here; running it again at every level of
+    # nesting repeated that walk once per level.
+    return _rounded(normalize(obj), nd)
+
+
+def _rounded(obj: Any, nd: int) -> Any:
     if isinstance(obj, dict):
-        return {k: _clean(v, nd) for k, v in obj.items()}
+        return {k: _rounded(v, nd) for k, v in obj.items()}
     if isinstance(obj, list):
-        return [_clean(v, nd) for v in obj]
+        return [_rounded(v, nd) for v in obj]
     return _r(obj, nd)
+
+
+def _by_week(series: pd.Series) -> Any:
+    """``series`` grouped by the Friday that closes each date's week: the bins and labels of
+    ``resample("W-FRI")`` for the weeks that have data, without the calendar of every week that
+    resample builds first (slow for long series)."""
+    index = series.index
+    return series.groupby(index.normalize() + pd.to_timedelta((4 - index.day_of_week) % 7, unit="D"))
 
 
 def _weekly(series: pd.Series, nd: int = 5) -> dict[str, list]:
     if series is None or len(series) == 0:
         return {"d": [], "v": []}
-    w = series.resample("W-FRI").last().dropna()
+    w = _by_week(series).last().dropna()
     return {"d": w.index.strftime("%Y-%m-%d").tolist(), "v": [round(float(v), nd) for v in w.to_numpy()]}
 
 
@@ -76,10 +101,61 @@ def _gate_map(report: dict[str, Any] | None) -> dict[str, Any]:
             for g in report.get("scorecard", [])}
 
 
+@functools.lru_cache(maxsize=1)
+def export_fingerprint() -> str:
+    """The code that turns a stored result into the exported series (this module, result decoding, the
+    rolling Sharpe ratio, JSON normalisation) and the library versions it runs on: keys recorded by
+    other code are not trusted."""
+    from qros import artifacts
+    from qros.util import hashing
+    from qros.validation import sensitivity
+
+    h = hashlib.sha256()
+    for path in (__file__, artifacts.__file__, sensitivity.__file__, hashing.__file__):
+        h.update(Path(path).read_bytes() + b"\0")
+    versions = {"qros": __version__, "python": platform.python_version(), "numpy": np.__version__,
+                "pandas": pd.__version__}
+    try:
+        versions["pyarrow"] = metadata.version("pyarrow")
+    except metadata.PackageNotFoundError:
+        versions["pyarrow"] = None
+    h.update(canonical_json(versions).encode())
+    return h.hexdigest()
+
+
+def _read_state(path: Path, reg: "Registry") -> dict[str, str]:
+    """Keys of the files an earlier incremental export wrote into this folder, if it ran the same code on
+    the same registry."""
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(state, dict) or state.get("format") != STATE_FORMAT \
+            or state.get("code") != export_fingerprint() or state.get("registry") != reg.registry_id \
+            or not isinstance(state.get("experiments"), dict):
+        return {}
+    return {str(k): str(v) for k, v in state["experiments"].items()}
+
+
 def export_site(reg: "Registry", out: str | Path, *, title: str | None = None, include_static: bool = True,
-                extra: dict[str, Any] | None = None) -> Path:
+                extra: dict[str, Any] | None = None, incremental: bool = False) -> Path:
+    """Write the dashboard for ``reg`` into ``out``.
+
+    With ``incremental``, an experiment file whose content is unchanged since the last incremental export
+    into ``out`` is left as it is (see the module notes). Without it every file is written, and a record
+    left by an earlier incremental export is removed. The files are the same either way.
+    """
     out = Path(out)
-    (out / "data" / "experiments").mkdir(parents=True, exist_ok=True)
+    detail_dir = out / "data" / "experiments"
+    detail_dir.mkdir(parents=True, exist_ok=True)
+    state_path = out / EXPORT_STATE
+    known = _read_state(state_path, reg) if incremental else {}
+    if known:  # a file that is gone is written again
+        present = {entry.name for entry in os.scandir(detail_dir)}
+        known = {k: v for k, v in known.items() if f"{k}.json" in present}
+    # No file is vouched for until this export has finished: an interrupted one leaves no record.
+    state_path.unlink(missing_ok=True)
+    file_keys: dict[str, str] = {}
     demo_raw = None
     try:
         from qros.registry import db
@@ -92,9 +168,14 @@ def export_site(reg: "Registry", out: str | Path, *, title: str | None = None, i
     experiments = reg.list_experiments()
     all_warnings = reg.warnings(active=True)
     by_exp: dict[str, list] = {}
+    by_scope: dict[str, list] = {}
+    by_hyp: dict[str, list] = {}
     for w in all_warnings:
         if w["experiment_id"]:
             by_exp.setdefault(w["experiment_id"], []).append(w)
+        by_scope.setdefault(w["scope_key"], []).append(w)
+        if w["hypothesis_id"] and w["scope_key"].startswith("hypothesis:"):
+            by_hyp.setdefault(w["hypothesis_id"], []).append(w)
     index_exps = []
     toy = []
     reports = {}
@@ -103,7 +184,7 @@ def export_site(reg: "Registry", out: str | Path, *, title: str | None = None, i
         reports[exp.id] = report
         sig = (report or {}).get("significance", {})
         pbo = (report or {}).get("pbo")
-        fam_warn = [w for w in all_warnings if w["scope_key"] == f"family:{exp.family}"]
+        fam_warn = by_scope.get(f"family:{exp.family}", [])
         entry = {
             "id": exp.id, "name": exp.name, "project": exp.project, "family": exp.family,
             "hypothesis": exp.hypothesis_id, "hypothesis_version": exp.hypothesis_version, "model": exp.model,
@@ -133,7 +214,7 @@ def export_site(reg: "Registry", out: str | Path, *, title: str | None = None, i
                     toy.append({"id": exp.id, "name": exp.name, **meta["toy"], "result_hash": exp.result_hash})
             except Exception:
                 pass
-        _export_detail(reg, exp, report, by_exp.get(exp.id, []), out)
+        file_keys[exp.id] = _export_detail(reg, exp, report, by_exp.get(exp.id, []), out, known.get(exp.id))
 
     hypotheses = []
     for h in reg.list_hypotheses():
@@ -141,8 +222,7 @@ def export_site(reg: "Registry", out: str | Path, *, title: str | None = None, i
         finished = [e.finished_at for e in exps if e.finished_at]
         hypotheses.append(_clean({
             **h.to_dict(), "experiments": [e.id for e in exps], "first_result_at": min(finished) if finished else None,
-            "notes": reg.notes(hypothesis=h.id), "warnings": [w for w in all_warnings if w["hypothesis_id"] == h.id
-                                                               and w["scope_key"].startswith("hypothesis:")],
+            "notes": reg.notes(hypothesis=h.id), "warnings": by_hyp.get(h.id, []),
             "timeline": [{"at": ev["at"], "action": ev["action"], "payload": ev["payload"]}
                          for ev in reg.events(entity="hypothesis", entity_id=h.id)],
         }))
@@ -166,7 +246,7 @@ def export_site(reg: "Registry", out: str | Path, *, title: str | None = None, i
                 heat = {"is": grid_matrix([p for p, _, _ in pairs], [a for _, a, _ in pairs], keys[0], keys[1]),
                         "oos": grid_matrix([p for p, _, _ in pairs], [b for _, _, b in pairs], keys[0], keys[1])}
         report = next((reports[m["id"]] for m in members if reports.get(m["id"])), None)
-        fam_warn = [w for w in all_warnings if w["scope_key"] == f"family:{fam['name']}"]
+        fam_warn = by_scope.get(f"family:{fam['name']}", [])
         families.append(_clean({
             "name": fam["name"], "description": fam.get("description"), "counts": counts,
             "members": [m["id"] for m in members], "keys": keys, "heat": heat,
@@ -236,34 +316,44 @@ def export_site(reg: "Registry", out: str | Path, *, title: str | None = None, i
         (out / "index.html").write_text(html, encoding="utf-8")
         for name, payload in assets.items():
             (out / name).write_bytes(payload)
+    if incremental:
+        state_path.write_text(json.dumps({"format": STATE_FORMAT, "code": export_fingerprint(),
+                                          "registry": reg.registry_id, "experiments": file_keys},
+                                         separators=(",", ":")), encoding="utf-8")
     return out
 
 
+def _series(reg: "Registry", exp: Any) -> dict[str, Any]:
+    """Weekly equity, drawdown, gross equity and rolling Sharpe ratio, from the stored result."""
+    frame = reg.result_frame(exp.id)
+    net = frame["net"]
+    equity = (1.0 + net).cumprod()
+    peak = np.maximum(equity.cummax(), 1.0)
+    dd = equity / peak - 1.0
+    # Weekly samples on one shared date axis; drawdowns keep each week's worst point.
+    eq_w = _by_week(equity).last().dropna()
+    rnd = lambda s, nd=5: [None if not np.isfinite(v) else round(float(v), nd) for v in s.to_numpy()]  # noqa: E731
+    series: dict[str, Any] = {"d": eq_w.index.strftime("%Y-%m-%d").tolist(), "equity": rnd(eq_w),
+                              "drawdown": rnd(_by_week(dd).min().reindex(eq_w.index))}
+    if "gross" in frame.columns:
+        series["gross_equity"] = rnd(_by_week((1.0 + frame["gross"]).cumprod()).last().reindex(eq_w.index))
+    ppy = exp.periods_per_year or 252
+    if len(net) > ppy + 10:
+        series["rolling_sharpe"] = _weekly(rolling_sharpe(net, int(ppy), ppy), nd=3)
+    return series
+
+
 def _export_detail(reg: "Registry", exp: Any, report: dict[str, Any] | None, warnings: list[dict[str, Any]],
-                   out: Path) -> None:
+                   out: Path, known: str | None = None) -> str:
+    """Write ``data/experiments/<id>.json`` and return its key; when ``known`` is that key already, the
+    file holds this content and is left alone (the stored result is not read)."""
     detail: dict[str, Any] = {"id": exp.id, "report": None, "series": None}
-    if exp.status in ("completed", "invalidated") and not (exp.summary or {}).get("metrics_only"):
-        frame = reg.result_frame(exp.id)
-        net = frame["net"]
-        equity = (1.0 + net).cumprod()
-        peak = np.maximum(equity.cummax(), 1.0)
-        dd = equity / peak - 1.0
-        # Weekly samples on one shared date axis; drawdowns keep each week's worst point.
-        eq_w = equity.resample("W-FRI").last().dropna()
-        rnd = lambda s, nd=5: [None if not np.isfinite(v) else round(float(v), nd) for v in s.to_numpy()]  # noqa: E731
-        series: dict[str, Any] = {"d": eq_w.index.strftime("%Y-%m-%d").tolist(), "equity": rnd(eq_w),
-                                  "drawdown": rnd(dd.resample("W-FRI").min().reindex(eq_w.index))}
-        if "gross" in frame.columns:
-            series["gross_equity"] = rnd((1.0 + frame["gross"]).cumprod().resample("W-FRI").last().reindex(eq_w.index))
-        ppy = exp.periods_per_year or 252
-        if len(net) > ppy + 10:
-            series["rolling_sharpe"] = _weekly(rolling_sharpe(net, int(ppy), ppy), nd=3)
-        detail["series"] = series
     detail["report"] = _clean(report) if report else None
     detail["history"] = _clean(reg.validation_history(exp.id))
     detail["notes"] = reg.notes(experiment=exp.id)
     detail["warnings"] = _clean(warnings)
-    detail["artifacts"] = [{k: a[k] for k in ("name", "kind", "sha256", "size", "media_type")} for a in reg.artifacts(exp.id)]
+    artifacts = reg.artifacts(exp.id)
+    detail["artifacts"] = [{k: a[k] for k in ("name", "kind", "sha256", "size", "media_type")} for a in artifacts]
     detail["environment"] = exp.environment
     detail["code"] = exp.code
     detail["metrics"] = _clean(exp.metrics)
@@ -273,12 +363,22 @@ def _export_detail(reg: "Registry", exp: Any, report: dict[str, Any] | None, war
     detail["data"] = [{"role": role, **reg.get_version(vid).to_dict()} for role, vid in exp.data.items()]
     for d in detail["data"]:
         d.pop("quality", None)
-    (out / "data" / "experiments" / f"{exp.id}.json").write_text(
-        json.dumps(_clean(detail), separators=(",", ":")), encoding="utf-8")
+    record = _clean(detail)    # cleaning works on each value separately, so the series is cleaned on its own below
+    source = None              # what the series is computed from
+    if exp.status in ("completed", "invalidated") and not (exp.summary or {}).get("metrics_only"):
+        result = next((a for a in artifacts if a["name"] == "result"), {})
+        source = [result.get("sha256"), (result.get("meta") or {}).get("storage"), result.get("media_type"),
+                  exp.periods_per_year]
+    key = sha256_text(json.dumps([source, record], separators=(",", ":")))
+    if key != known:
+        if source is not None:
+            record["series"] = _clean(_series(reg, exp))
+        (out / "data" / "experiments" / f"{exp.id}.json").write_text(json.dumps(record, separators=(",", ":")),
+                                                                     encoding="utf-8")
+    return key
 
 
 def serve(directory: str | Path, port: int = 8765, open_browser: bool = False) -> None:  # pragma: no cover - interactive
-    import functools
     import http.server
     import webbrowser
     handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(directory))

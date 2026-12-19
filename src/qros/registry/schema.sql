@@ -1,4 +1,4 @@
--- qros registry schema, version 2 (v1 registries are upgraded in place by qros.registry.db.migrate).
+-- qros registry schema, version 3 (older registries are upgraded in place by qros.registry.db.migrate).
 -- Timestamps are UTC ISO-8601 strings; JSON columns hold canonical JSON (sorted keys).
 -- Append-only tables are enforced with triggers, so history cannot be edited through SQL either.
 
@@ -198,6 +198,8 @@ CREATE TABLE notes (
     text          TEXT NOT NULL,
     created_at    TEXT NOT NULL
 );
+CREATE INDEX ix_notes_experiment ON notes(experiment_id);    -- v3
+CREATE INDEX ix_notes_hypothesis ON notes(hypothesis_id);    -- v3
 
 CREATE TABLE tags (
     experiment_id TEXT NOT NULL REFERENCES experiments(id),
@@ -236,6 +238,7 @@ CREATE TABLE validations (
     report_json   TEXT NOT NULL,
     report_sha256 TEXT NOT NULL
 );
+CREATE INDEX ix_validations_experiment ON validations(experiment_id);    -- v3
 
 CREATE TABLE warnings (
     id               TEXT PRIMARY KEY,          -- W-00001
@@ -265,6 +268,7 @@ CREATE TABLE reproductions (
     environment_json TEXT,
     note             TEXT
 );
+CREATE INDEX ix_reproductions_experiment ON reproductions(experiment_id);    -- v3
 
 -- ------------------------------------------------------------------ connected repositories (v2, qros sync)
 
@@ -315,6 +319,9 @@ CREATE TABLE events (
     prev_hash    TEXT NOT NULL,
     hash         TEXT NOT NULL
 );
+-- v3: one entity's history (an experiment's, a hypothesis's) without reading the whole log. The rowid
+-- (seq) is the index's last column, so each history comes out in log order.
+CREATE INDEX ix_events_entity ON events(entity_id);
 
 -- ------------------------------------------------------------------ immutability
 

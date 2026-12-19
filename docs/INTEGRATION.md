@@ -124,7 +124,9 @@ qros adapter hft-sim ../hft-sim
 | `hft-sim` | `reports/rqN.manifests.json`, `python/.cache/*.json` | scalar per-agent P&L; reproducible by re-running the recorded `hftsim run` command and comparing the event digest |
 
 Writing a new adapter: subclass `qros.adapters.projects.ProjectAdapter`, implement `discover(root)`
-to yield `(manifest_dict, base_dir, frames)` tuples, and register it in `ADAPTERS`.
+to yield `(manifest_dict, base_dir, frames)` tuples, and register it in `ADAPTERS`. Implement
+`inputs(root)` too, returning the files `discover` reads (found with globs or directory listings, none
+opened), so that `qros sync` can skip the repository when none of them has changed.
 
 ## 5. Connections and sync (many repositories, one registry)
 
@@ -163,7 +165,25 @@ qros sync connections.toml --dry-run     # what would change; every record is ch
 qros sync connections.toml --dashboard   # sync, re-validate, rebuild the dashboard
 qros sync connections.toml --status      # per connection: records, current, missing, failed, superseded
 qros sync connections.toml --only portfolio-lab --retry-failed
+qros sync connections.toml --full        # read every repository, also those whose files are unchanged
+                                         # (with --dashboard: rewrite every dashboard file too)
 ```
+
+A repository whose result files are unchanged is not read again. After a pass with no failures, the
+sync stores each connection's input files with their sizes and modification times, together with the
+connection's options and a fingerprint of the qros code that read them. The next sync compares only
+those, which costs one directory listing instead of opening every file. Any difference (a file
+rewritten, added or removed, an edited option, another qros version) means a full read. A file
+written less than three seconds before a pass is not trusted to its timestamp, because file times can
+have a coarse tick. Its connection is read again next time. Every built-in adapter lists its inputs except
+`manifests`: the files a manifest refers to are only known by reading it, so manifest connections are
+always read in full. `--full` reads everything regardless.
+
+The dashboard export works the same way. An experiment's file is rewritten only when its content
+changed: its key (recorded in the dashboard folder's `.qros-export.json`) is a hash of the file's
+content apart from the equity series, plus the stored result and settings the series is drawn from,
+so an unchanged experiment's stored result is not read again. The index and the audit log are always
+rewritten, and a different qros version rewrites everything.
 
 Generic adapters (templates are Python `str.format` strings over a record's fields; `{field:.8}` cuts
 text):

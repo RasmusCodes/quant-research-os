@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -390,7 +391,7 @@ def _sync(args: argparse.Namespace, cfg: Any, reg: Any, path: Path) -> int:
     if not args.status:
         conns = cfg.select(args.only)
         log = None if args.json else (lambda line: print(line, flush=True))
-        result = run_sync(reg, conns, dry_run=args.dry_run, retry_failed=args.retry_failed,
+        result = run_sync(reg, conns, dry_run=args.dry_run, retry_failed=args.retry_failed, full=args.full,
                           validate=not args.no_validate, log=log)
         if args.json:
             _print(result.to_dict(), True)
@@ -410,8 +411,9 @@ def _sync(args: argparse.Namespace, cfg: Any, reg: Any, path: Path) -> int:
         if args.dashboard and not args.dry_run:
             from qros.dashboard.export import export_site
             out = Path(args.dashboard) if isinstance(args.dashboard, str) else (cfg.dashboard or path / "dashboard")
-            export_site(reg, out, title=cfg.title)
-            print(f"dashboard written to {out}")
+            t0 = time.perf_counter()
+            export_site(reg, out, title=cfg.title, incremental=not args.full)
+            print(f"dashboard written to {out} ({time.perf_counter() - t0:.0f} s)")
         failed = any(c.error for c in result.connections)
         return 1 if failed else 0
     rows = sync_status(reg)
@@ -429,7 +431,7 @@ def cmd_dashboard(args: argparse.Namespace) -> int:
     from qros.dashboard.export import export_site, serve
     reg = _registry(args)
     out = Path(args.out or (Path(reg.path) / "dashboard"))
-    export_site(reg, out, title=args.title)
+    export_site(reg, out, title=args.title, incremental=not args.full)
     print(f"dashboard written to {out}")
     if args.serve:
         serve(out, port=args.port, open_browser=args.open)
@@ -656,9 +658,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--only", action="append", metavar="NAME", help="sync only this connection (repeatable)")
     s.add_argument("--dry-run", action="store_true", help="report what would change; write nothing")
     s.add_argument("--retry-failed", action="store_true", help="retry records that failed with unchanged content")
+    s.add_argument("--full", action="store_true",
+                   help="read every connection, also those whose input files are unchanged since the last sync "
+                        "(and with --dashboard, write every dashboard file)")
     s.add_argument("--no-validate", action="store_true", help="skip re-validating the families that changed")
     s.add_argument("--dashboard", nargs="?", const=True, metavar="DIR",
-                   help="export the dashboard afterwards (to DIR, or the file's dashboard folder)")
+                   help="export the dashboard afterwards (to DIR, or the file's dashboard folder); experiment "
+                        "files whose content is unchanged are left as they are")
     s.add_argument("--status", action="store_true", help="show each connection's records and last sync; no sync")
     s.add_argument("--show-failures", type=int, default=5, metavar="N")
     s.add_argument("--json", action="store_true")
@@ -667,6 +673,9 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("dashboard", help="export (and optionally serve) the dashboard")
     s.add_argument("--out")
     s.add_argument("--title")
+    s.add_argument("--full", action="store_true",
+                   help="write every file (by default an experiment file whose content is unchanged since the "
+                        "last export into the folder is left as it is)")
     s.add_argument("--serve", action="store_true")
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--open", action="store_true")

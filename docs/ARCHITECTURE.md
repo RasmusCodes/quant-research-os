@@ -34,9 +34,9 @@ traceable to a locked question, exact data, exact code and the full list of thin
 | `qros.runner` | Managed runs and reproduction |
 | `qros.tracking` | The `track()` context manager for code that runs outside qros |
 | `qros.adapters` | Run manifests (any language), adapters for existing project layouts, the generic (configurable) adapters, and the dated evidence a source keeps (git history of its pre-registration documents) |
-| `qros.sync` | Connections files, the sync ledger, superseding changed results, and re-validating the families a sync touched |
+| `qros.sync` | Connections files, the sync ledger, superseding changed results, skipping connections whose input files are unchanged, and re-validating the families a sync touched |
 | `qros.compare` | Side-by-side comparison with paired bootstrap tests |
-| `qros.dashboard` | Registry export and the static web app |
+| `qros.dashboard` | Registry export (incremental: an experiment's file is rewritten only when its content changed) and the static web app |
 | `qros.examples` | Synthetic market, demo strategies, the scripted demo, the browser-reproducible toy |
 
 ## Data model
@@ -63,6 +63,17 @@ A registry is a folder (`.qros/` by convention) holding `registry.db` and `objec
 | `events` | audit-log entry (hash chain) | **append-only** |
 | `sync_sources` | record in a connected repository: its content hash, the experiment it became, its status | updated by each sync |
 | `sync_runs` | sync of one connection: counts and error | append-only |
+
+`meta` holds registry-wide settings (id, creation time, researcher) and, under `sync.inputs/<connection>`,
+the input signature of each connection's last clean sync pass (file sizes and modification times,
+connection options, code fingerprint), which lets the next sync skip an unchanged repository.
+
+The schema carries a version (`PRAGMA user_version`, currently 3). Opening a registry made by an older
+qros upgrades it in place, one version per transaction, and records a `registry.migrated` event; a
+newer registry is refused by an older qros. Version 2 added the sync tables and the claimed
+pre-registration columns; version 3 added indexes for looking up one experiment's validations, notes,
+reproductions and events, which otherwise read the whole table (a dashboard export does that for every
+experiment).
 
 ## Experiment lifecycle
 

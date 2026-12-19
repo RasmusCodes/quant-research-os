@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import glob
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any, Iterator
@@ -35,9 +36,28 @@ __all__ = ["ADAPTERS", "ProjectAdapter", "Record", "get_adapter"]
 # ----------------------------------------------------------------------------- rl-trading-lab
 
 
+def _subdirs(folder: Path) -> list[Path]:
+    """Sub-folders, from one directory listing (no per-entry stat)."""
+    try:
+        with os.scandir(folder) as it:
+            return sorted((Path(e.path) for e in it if e.is_dir()), key=lambda p: p.name)
+    except OSError:
+        return []
+
+
 class RLTradingLabAdapter(ProjectAdapter):
     name = "rl-trading-lab"
     holdout_start = "2019-01-01"
+
+    def inputs(self, root: str | Path, experiments: list[str] | None = None, **options: Any) -> list[Path]:
+        runs = Path(root) / "runs"
+        files = [run / "eval.json" for run in _subdirs(runs / "holdout_spy")]   # their count sets max_touches
+        for group in _subdirs(runs):
+            if group.name.startswith("_") or group.name == "baselines" or (experiments and group.name not in experiments):
+                continue
+            for run in _subdirs(group):
+                files += [run / "config.json", run / "eval.json", run / "ledger_test.csv"]
+        return files
 
     def discover(self, root: str | Path, experiments: list[str] | None = None, **options: Any) -> Iterator[Record]:
         root = Path(root)
@@ -141,6 +161,14 @@ def _statarb_preregistrations(root: Path) -> dict[str, dict[str, Any]]:
 class StatarbAdapter(ProjectAdapter):
     name = "statarb"
 
+    def inputs(self, root: str | Path, **options: Any) -> list[Path]:
+        root = Path(root)
+        dash = root / "results" / "dashboard"
+        names = ("books.json", "daily_net_base.parquet", "daily_gross.parquet", "daily_turnover.parquet",
+                 "daily_gross_exposure.parquet")
+        # the pre-registrations give each note's hypothesis title, which is part of a record's content
+        return [dash / n for n in names] + sorted((root / "reports").glob("*_preregistration.md"))
+
     def discover(self, root: str | Path, **options: Any) -> Iterator[Record]:
         root = Path(root)
         dash = root / "results" / "dashboard"
@@ -184,6 +212,9 @@ class StatarbAdapter(ProjectAdapter):
 
 class SportsQuantAdapter(ProjectAdapter):
     name = "sports-quant"
+
+    def inputs(self, root: str | Path, leagues: tuple[str, ...] = ("nba", "nfl"), **options: Any) -> list[Path]:
+        return [Path(root) / "outputs" / league / "backtest_paths.parquet" for league in leagues]
 
     def discover(self, root: str | Path, leagues: tuple[str, ...] = ("nba", "nfl"), **options: Any) -> Iterator[Record]:
         root = Path(root)
@@ -238,6 +269,11 @@ def _args_to_params(args: list[str]) -> dict[str, Any]:
 
 class HftSimAdapter(ProjectAdapter):
     name = "hft-sim"
+
+    def inputs(self, root: str | Path, **options: Any) -> list[Path]:
+        root = Path(root)
+        return [Path(f) for f in sorted(glob.glob(str(root / "python" / ".cache" / "*.json")))] + \
+            sorted((root / "reports").glob("rq*.manifests.json"))
 
     def discover(self, root: str | Path, **options: Any) -> Iterator[Record]:
         root = Path(root)

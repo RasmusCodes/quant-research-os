@@ -29,6 +29,17 @@ class ProjectAdapter:
     def discover(self, root: str | Path, **options: Any) -> Iterator[Record]:  # pragma: no cover - interface
         raise NotImplementedError
 
+    def inputs(self, root: str | Path, **options: Any) -> list[Path] | None:
+        """The files whose content decides what :meth:`discover` yields, found without opening any of
+        them (globs and directory listings only), or None when the adapter cannot tell.
+
+        `qros sync` compares their sizes and modification times with its last complete pass and does
+        not re-read a connection whose inputs are unchanged. Files that only feed what the content hash
+        leaves out (pre-registration text, run times) need not be listed; a file that does not exist
+        may be (its appearance then counts as a change).
+        """
+        return None
+
     def ingest(self, reg: "Registry", root: str | Path, *, limit: int | None = None,
                select: Callable[[dict[str, Any]], bool] | None = None, validate: bool = True,
                **options: Any) -> list[str]:

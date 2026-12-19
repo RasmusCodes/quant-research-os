@@ -372,6 +372,13 @@ def prior_touches(root: Path, spec: dict[str, Any] | None) -> list[dict[str, Any
     return out
 
 
+def ledger_inputs(root: Path, options: dict[str, Any]) -> list[Path]:
+    """Holdout ledgers a connection reads (its own ``holdout`` and any set by ``overrides``)."""
+    specs = [options.get("holdout")] + [(rule.get("set") or {}).get("holdout") for rule in options.get("overrides") or []]
+    return [root / s["ledger"]["path"] for s in specs
+            if isinstance(s, dict) and isinstance(s.get("ledger"), dict) and s["ledger"].get("path")]
+
+
 def holdout_for(spec: dict[str, Any] | None, fields: dict[str, Any], priors: list[dict[str, Any]],
                 span: tuple[pd.Timestamp, pd.Timestamp] | None = None, before: str | None = None) -> dict[str, Any] | None:
     """The record's holdout section. Only looks recorded before the run's start (``before``) are its
@@ -497,6 +504,10 @@ class RtsSdkAdapter(ProjectAdapter):
 
     name = "rts-sdk"
 
+    def inputs(self, root: str | Path, *, project: str | None = None, path: str = "results/rts_experiments.json",
+               **options: Any) -> list[Path]:
+        return [Path(root) / path, *ledger_inputs(Path(root), options)]
+
     def discover(self, root: str | Path, *, project: str | None = None, path: str = "results/rts_experiments.json",
                  **options: Any) -> Iterator[Record]:
         root = Path(root)
@@ -567,6 +578,10 @@ class MetricsTableAdapter(ProjectAdapter):
     """One record per row of a results table (scalar results: a test statistic, a reported Sharpe)."""
 
     name = "metrics-table"
+
+    def inputs(self, root: str | Path, *, project: str | None = None, files: Any = None,
+               **options: Any) -> list[Path]:
+        return [*expand(Path(root), files), *ledger_inputs(Path(root), options)]
 
     def discover(self, root: str | Path, *, project: str | None = None, files: Any = None,
                  **options: Any) -> Iterator[Record]:
@@ -776,6 +791,10 @@ class ReturnsTableAdapter(ProjectAdapter):
     """
 
     name = "returns-table"
+
+    def inputs(self, root: str | Path, *, project: str | None = None, files: Any = None,
+               **options: Any) -> list[Path]:
+        return [*expand(Path(root), files), *ledger_inputs(Path(root), options)]
 
     def discover(self, root: str | Path, *, project: str | None = None, files: Any = None,
                  **options: Any) -> Iterator[Record]:

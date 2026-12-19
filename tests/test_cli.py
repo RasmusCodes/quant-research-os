@@ -50,6 +50,9 @@ def test_cli_end_to_end(workdir, capsys):
     assert (workdir / "bundle.zip").exists()
     assert main(["dashboard", "--out", "site"]) == 0
     assert (workdir / "site" / "data" / "index.json").exists() and (workdir / "site" / "index.html").exists()
+    assert (workdir / "site" / ".qros-export.json").exists()       # incremental unless --full
+    assert main(["dashboard", "--out", "site", "--full"]) == 0
+    assert not (workdir / "site" / ".qros-export.json").exists()
     assert main(["audit", "--limit", "5"]) == 0
 
 
