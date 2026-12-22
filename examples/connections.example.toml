@@ -10,10 +10,10 @@ title = "Research registry"
 registry = "registry"
 dashboard = "dashboard"
 
-# A research-terminal SDK log (results/rts_experiments.json).
+# A research-terminal SDK log (results/terminal_experiments.json).
 [[connection]]
 name = "forecast-lab"
-adapter = "rts-sdk"
+adapter = "terminal-sdk"
 root = "../forecast-lab"
 [connection.options]
 key_sub = [['[-+]?\d+\.\d+%?', '#']]          # names quote their result: mask the numbers

@@ -41,7 +41,7 @@ def connection(conn_name, adapter, root, **options):
 
 def write_sdk(root, entries):
     (root / "results").mkdir(parents=True, exist_ok=True)
-    (root / "results" / "rts_experiments.json").write_text(json.dumps(entries), encoding="utf-8")
+    (root / "results" / "terminal_experiments.json").write_text(json.dumps(entries), encoding="utf-8")
 
 
 def sdk_entry(name, p, hyp="H1", period="2015-2026", logged="2025-12-01T10:00:00"):
@@ -148,7 +148,7 @@ def test_sdk_sync_claims_adjusts_supersedes_and_keeps_missing(reg, tmp_path):
     git(repo, "commit", "-q", "-m", "prereg", when="2025-11-01T00:00:00+00:00")
     ps = [0.001, 0.02, 0.3, 0.8]
     write_sdk(repo, [sdk_entry(f"H1 task {i}: skill +{i}.5%", p) for i, p in enumerate(ps)])
-    conn = connection("proj", "rts-sdk", repo, key_sub=[[r"[-+]?\d+\.\d+%?", "#"]])
+    conn = connection("proj", "terminal-sdk", repo, key_sub=[[r"[-+]?\d+\.\d+%?", "#"]])
 
     first = run_sync(reg, [conn]).connections[0]
     assert (first.discovered, first.added, first.failed) == (4, 4, 0), first.failures
@@ -236,13 +236,13 @@ def test_cli_sync_with_a_json_connections_file(tmp_path, capsys):
     cfg = tmp_path / "hub" / "connections.json"
     cfg.parent.mkdir()
     cfg.write_text(json.dumps({"registry": "registry", "connection": [
-        {"name": "p", "adapter": "rts-sdk", "root": "../p"},
-        {"name": "off", "adapter": "rts-sdk", "root": "../nowhere", "enabled": False}]}), encoding="utf-8")
+        {"name": "p", "adapter": "terminal-sdk", "root": "../p"},
+        {"name": "off", "adapter": "terminal-sdk", "root": "../nowhere", "enabled": False}]}), encoding="utf-8")
     assert main(["sync", str(cfg)]) == 0
     assert main(["sync", str(cfg)]) == 0
     assert "2 unchanged" in capsys.readouterr().out
     assert main(["sync", str(cfg), "--status"]) == 0
-    assert "rts-sdk" in capsys.readouterr().out
+    assert "terminal-sdk" in capsys.readouterr().out
     assert main(["sync", str(cfg), "--only", "off"]) == 1   # its root does not exist
     assert "off: ERROR" in capsys.readouterr().out
 
@@ -254,7 +254,7 @@ def test_sdk_options_prefer_raw_p_map_ids_and_skip_empty_entries(tmp_path):
          "logged": "2025-12-01T10:00:00"},
         {"name": "descriptive", "metrics": {"table": {"a": 1}}, "hypothesis": "Q2", "logged": "2025-12-01T10:00:00"},
     ])
-    adapter = get_adapter("rts-sdk")
+    adapter = get_adapter("terminal-sdk")
     recs = list(adapter.discover(repo, project="s", hypothesis_pattern=r"^(Q\d+)", hypothesis_sub=[["^Q", "H"]],
                                  metrics_prefer={"p_value": ["p_unadjusted", "p_value"]}, notes="See {name}."))
     assert len(recs) == 1 and [key for key, _ in adapter.skipped] == ["descriptive"]
@@ -413,7 +413,7 @@ def test_dry_run_on_a_new_hub_checks_records_without_writing(tmp_path, capsys):
     cfg = tmp_path / "hub" / "connections.json"
     cfg.parent.mkdir()
     cfg.write_text(json.dumps({"registry": "registry", "connection": [
-        {"name": "m", "adapter": "manifests", "root": "../m"}, {"name": "sdk", "adapter": "rts-sdk", "root": "../m"}]}),
+        {"name": "m", "adapter": "manifests", "root": "../m"}, {"name": "sdk", "adapter": "terminal-sdk", "root": "../m"}]}),
         encoding="utf-8")
     assert main(["sync", str(cfg), "--dry-run"]) == 0
     out = capsys.readouterr().out
@@ -512,7 +512,7 @@ def test_cli_sync_full_reads_unchanged_connections_again(tmp_path, capsys):
     cfg = tmp_path / "hub" / "connections.json"
     cfg.parent.mkdir()
     cfg.write_text(json.dumps({"registry": "registry",
-                               "connection": [{"name": "p", "adapter": "rts-sdk", "root": "../p"}]}), encoding="utf-8")
+                               "connection": [{"name": "p", "adapter": "terminal-sdk", "root": "../p"}]}), encoding="utf-8")
     assert main(["sync", str(cfg)]) == 0
     assert main(["sync", str(cfg)]) == 0
     assert "p: input files unchanged, not re-read; 1 unchanged" in capsys.readouterr().out

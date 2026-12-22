@@ -143,7 +143,7 @@ dashboard = "dashboard"          # `qros sync --dashboard` writes the static sit
 
 [[connection]]
 name = "weather-lab"
-adapter = "rts-sdk"              # results/rts_experiments.json
+adapter = "terminal-sdk"              # results/terminal_experiments.json
 root = "../weather-lab"
 [connection.options]
 key_sub = [['[-+]?\d+\.\d+%?', '#']]                         # names quote results: mask the numbers
@@ -190,7 +190,7 @@ text):
 
 | Adapter | Reads | One experiment per |
 |---|---|---|
-| `rts-sdk` | the research-terminal SDK log `results/rts_experiments.json` | logged result (its metrics, period, hypothesis id, verdict) |
+| `terminal-sdk` | the research-terminal SDK log `results/terminal_experiments.json` | logged result (its metrics, period, hypothesis id, verdict) |
 | `metrics-table` | rows of CSV, TSV, Parquet, JSON or JSONL (`json_path` selects a list or an object of records) | row: reported statistics |
 | `returns-table` | return series: `wide`, `single`, `long` or `json` layouts (JSON series as an object or a list named by `series_name`) | series: qros recomputes Sharpe, DSR, PBO and out-of-sample tests |
 | `manifests` | run manifests the repository writes itself | manifest |

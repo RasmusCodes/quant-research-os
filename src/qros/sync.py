@@ -8,7 +8,7 @@ and the adapter's options (see ``qros.adapters.generic``)::
 
     [[connection]]
     name = "market-weather-forecast"
-    adapter = "rts-sdk"
+    adapter = "terminal-sdk"
     root = "../market-weather-forecast"
     [connection.options]
     key_sub = [['[-+]?\\d+\\.\\d+%?', '#']]    # names quote their result: mask the numbers

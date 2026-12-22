@@ -4,7 +4,7 @@ Four adapters read the layouts the research repositories already write. A connec
 ``qros.sync``) names one and gives its options; nothing is imported from the source repository and
 nothing in it is changed.
 
-* ``rts-sdk`` - the research-terminal SDK log (``results/rts_experiments.json``): one record per
+* ``terminal-sdk`` - the research-terminal SDK log (``results/terminal_experiments.json``): one record per
   logged result, with the source's own metrics, period, hypothesis id and verdict.
 * ``metrics-table`` - rows of a CSV, Parquet, JSON or JSONL results table: one record per row.
 * ``returns-table`` - return series in wide, single-series, long or JSON layouts: one record per
@@ -490,7 +490,7 @@ def _ppy(options: dict[str, Any], fields: dict[str, Any]) -> float | None:
         raise ManifestError(f"periods_per_year {value!r} is not a number") from None
 
 
-# ----------------------------------------------------------------------------- rts-sdk
+# ----------------------------------------------------------------------------- terminal-sdk
 
 
 class RtsSdkAdapter(ProjectAdapter):
@@ -502,13 +502,13 @@ class RtsSdkAdapter(ProjectAdapter):
     adding one.
     """
 
-    name = "rts-sdk"
+    name = "terminal-sdk"
 
-    def inputs(self, root: str | Path, *, project: str | None = None, path: str = "results/rts_experiments.json",
+    def inputs(self, root: str | Path, *, project: str | None = None, path: str = "results/terminal_experiments.json",
                **options: Any) -> list[Path]:
         return [Path(root) / path, *ledger_inputs(Path(root), options)]
 
-    def discover(self, root: str | Path, *, project: str | None = None, path: str = "results/rts_experiments.json",
+    def discover(self, root: str | Path, *, project: str | None = None, path: str = "results/terminal_experiments.json",
                  **options: Any) -> Iterator[Record]:
         root = Path(root)
         project = project or root.name
